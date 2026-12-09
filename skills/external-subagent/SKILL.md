@@ -18,7 +18,7 @@ Use this skill to delegate local-codebase subtasks or second-opinion reviews dir
 
 ## 2. Available MCP Tools (`agy-powertools_external`)
 
-Call these 6 tools directly with `call_mcp_tool`:
+Call these 8 tools directly with `call_mcp_tool`:
 
 1. `external_list_workers`
    - Checks whether external subagents are enabled (`enabled: true/false`), inspects the user's configured default target, effort, model-override lock (`configured.allowModelOverride`), permission ceiling, and native reactive `wakeupCapability` (`enabled`, `nativePushAvailable`, `via`, `sidecarAvailable`, `preToolHookConfigured`), reports local OpenAI Codex availability plus its dynamic `codex.models` catalog (with exact case-sensitive slugs and per-model `supportedReasoningEfforts`), reports local Claude Code availability on demand (`includeClaudeCatalog: true` or when a `claude::*` target is configured), lists Direct-API providers, and returns live `activeWorkers` (with `runId` and `stillRunning: true`) and `recentWorkers` (with context window occupancy and output speed telemetry).
@@ -47,7 +47,28 @@ Call these 6 tools directly with `call_mcp_tool`:
    - `action: "merge"` with `strategy: "apply"` writes the worker patch into the main working tree without staging it. A fallback to `git apply --3way` requires a clean `--check`. `strategy: "merge_commit"` records a `--no-ff` merge commit. A conflict returns `{ ok: false, conflict: true, code: "merge-conflict" }` and preserves the main workspace, isolated worktree, and `agy-worker/<sessionId>` branch.
    - `action: "discard"` removes the worktree, its sidecar metadata, and the `agy-worker/<sessionId>` branch. Discarding an already closed worktree is idempotent. `merge` and `discard` return `code: "session-active"` while the session is still running. `diff` and `merge` on a closed worktree return `code: "worktree-already-merged"` or `code: "worktree-already-discarded"`.
 
-## 3. Target Formats and Exact Model Slugs
+7. `external_team_create`
+   - Creates a Shared Task Team: a validated DAG task board plus a strict point-to-point mailbox shared by several Direct-API workers.
+   - Arguments: `title` (required), `tasks` (required, 1 to 64 entries of `{ id, title, description?, blockedBy?, writeScopes?, assignedTo? }`), plus optional `goal`, `cwd`, `parentConversationId`, `maxMessagesPerMember` (default 12, max 12), and `maxMessageChars` (default 600, max 600).
+   - The board rejects duplicate task ids (`code: "duplicate-task-id"`), missing `blockedBy` references (`code: "unknown-dependency"`), and circular dependencies (`code: "cyclic-dependency"`). Cap the board at 64 tasks.
+   - Returns `{ ok: true, teamId, team, summary, message }`. Launch each member afterwards with `external_worker_run({ teamId, memberName, prompt, cwd, async: true })`.
+8. `external_team_status`
+   - Inspects or deletes a Shared Task Team. Arguments are optional `teamId`, `conversationId`, `includeUnscoped`, and `action` (`"status"` default, or `"delete"`).
+   - With `teamId` it returns one team with annotated `ready` and `blockedByFailed` task flags plus `members`, `messages`, and `summary`. With no `teamId` it lists recent teams as compact UI ready summaries. `action: "delete"` requires `teamId` and removes the team record.
+
+## 3. Shared Task Team Protocol (Direct-API only)
+
+- **Direct-API only**: `teamId` is accepted only by Direct-API targets. Native Codex, Claude Code, and companion-adapter targets return `code: "team-direct-api-only"`. An unknown team returns `code: "team-not-found"`.
+- **One member name per worker**: pass `memberName` (1 to 64 characters of letters, digits, dash, or underscore) so teammates can address you. Omit it and a sanitized slug of `role` or the session id is used.
+- **The 7 worker team tools**, appended only when `teamId` is set: `team_list_tasks`, `team_claim_task`, `team_complete_task`, `team_fail_task`, `team_send_message`, `team_read_inbox`, and `team_wait_for_update`.
+- **Claim before editing**: members claim a task atomically (`team_claim_task`, compare-and-swap on the task version) and must not write outside that task's `writeScopes`. A second claim on a taken task returns `code: "task-already-claimed"`.
+- **Report evidence**: `team_complete_task({ taskId, resultSummary })` takes concrete evidence such as changed files, commands run, and verification notes. `team_fail_task` records the blocker. Either way, downstream tasks unblock or fail instead of waiting forever.
+- **Strict point-to-point mailbox**: `team_send_message` addresses exactly one teammate. Broadcast targets (`*`, `all`, `everyone`, `broadcast`, `team`) return `code: "broadcast-not-allowed"`, and self-send returns `code: "self-send-not-allowed"`. Messages are capped per member (default 12) and per team (120), so use the mailbox only for interface handoffs and hard blockers, never for polite chatter.
+- **Zero-token waiting**: `team_wait_for_update` blocks until a teammate message arrives (`reason: "inbox"`), a task becomes ready (`reason: "task-ready"`), the team reaches a terminal state (`reason: "terminal"`), the wait budget expires (`reason: "timeout"`), or the worker is aborted (`reason: "aborted"`). Never busy-poll `team_list_tasks`.
+- **Automatic inbox delivery**: unread teammate messages are also injected as a single `[Team Inbox for <memberName>]` user turn before each model step, so a member sees handoffs immediately without spending a turn.
+- **Crash safety**: if a worker fails or is aborted while holding a claimed task, the host marks that task `failed` so downstream members are released instead of deadlocking.
+
+## 4. Target Formats and Exact Model Slugs
 
 - **Omit `target` and `reasoningEffort` by default**: Always let `external_ask` and `external_worker_run` inherit the user's configured Settings target and effort unless the user explicitly asks to switch models or effort. Unless the user enables "Allow main chat to override model & effort" (`externalAllowModelOverride`) in Settings, configured target and effort values are locked and any differing `target` or `reasoningEffort` is clamped back to the user's configured Settings (`targetLocked: true` / `effortLocked: true`).
 - **Direct-API target**: `<providerId>::<model>` across the 4 Direct-API protocols (`openai`, `openai-responses`, `anthropic`, `gemini`). Supports `reasoningEffort` (`none`, `low`, `medium`, `high`, `xhigh`); omit it to use the user's configured `externalWorkerEffort` or the model default.
@@ -63,7 +84,7 @@ Call these 6 tools directly with `call_mcp_tool`:
   - `workspace-exec` uses `--permission-prompts none` and requires Claude Code CLI `>= 2.1.259`; older versions are explicitly rejected instead of passing unsupported flags.
   - Local Claude Code CLI inherits the user's configured local MCP servers and hooks (it is not an isolated sandbox). On follow-up resume, `full-access` automatically downgrades to `workspace-write` unless explicitly re-requested while the Settings ceiling still allows `full-access`.
 
-## 4. Zero-Polling Native Reactive Wakeup and Graceful `schedule` Fallback
+## 5. Zero-Polling Native Reactive Wakeup and Graceful `schedule` Fallback
 
 Antigravity enforces a hard 3-minute (`180s`) deadline per MCP tool call. External workers run in the background with a default `timeoutMs` of `7200000` (2 hours) and a maximum of `14400000` (4 hours). Codex has a 15-minute inactivity watchdog and Claude Code has a 90-second default watchdog. Override the inactivity watchdog with `idleTimeoutMs`.
 
@@ -80,7 +101,7 @@ Direct-API workers default to unlimited steps (`maxSteps: 0`). Pass a positive i
   - Prefer setting a single Antigravity native `schedule` timer (or a bounded `external_wait_workers` wait) and then checking with `external_wait_workers({ batchId })` or `external_worker_run({ sessionId, waitOnly: true })` instead of repeated 120s polling loops.
 - **Never re-send the prompt or treat `stillRunning: true` as a failure**: re-sending the prompt is unnecessary because the worker is still making progress in the background.
 
-## 5. Parallel Batch Workflow and Multi-Turn Follow-Ups
+## 6. Parallel Batch Workflow and Multi-Turn Follow-Ups
 
 - **Single background task**: call `external_worker_run({ prompt, cwd, role, permission })` (or add `async: true` to return immediately). If it returns `stillRunning: true` with `wakeArmed: true`, end your turn and wait for the wakeup `<SYSTEM_MESSAGE>`, then collect with `external_worker_run({ sessionId, waitOnly: true })` or `external_wait_workers({ batchId })`.
 - **Parallel batch workflow (zero-polling coalesced wakeup)**:
@@ -99,7 +120,7 @@ Direct-API workers default to unlimited steps (`maxSteps: 0`). Pass a positive i
 - **Follow-up on a finished session**: call `external_worker_run({ sessionId, prompt, cwd })` with a new prompt and the absolute workspace path. Direct-API replays persisted messages. Native Codex runs `codex exec resume` on the stored thread ID. Native Claude Code runs `claude --resume` on the stored session ID.
 - **Stopping a running worker**. Call `external_stop_worker({ sessionId, reason })` when the user asks to cancel a worker. If the MCP caller cannot verify the conversation, use Stop in the Powertools UI. Wait for shutdown before resuming the worker with new instructions.
 
-## 6. Permission Ceiling and Disabled State
+## 7. Permission Ceiling and Disabled State
 
 - External subagents run only when enabled in Powertools Settings (`externalSubagents: true`). When turned off, `external_ask` and `external_worker_run` return `{ ok: false, code: "disabled", error: "Powertools external subagents are disabled in Settings." }`.
 - Request the minimum permission needed. A local Codex or Claude Code worker starts with `full-access` only if Settings allows it and the call explicitly requests `permission: "full-access"`. With that ceiling, omitted permission defaults to `workspace-write`. Codex uses `danger-full-access` and Claude Code uses `--dangerously-skip-permissions` only for explicitly granted full access; both apply the current ceiling on resume, and Claude Code downgrades omitted resume permission from `full-access` to `workspace-write`. Direct API workers reject `full-access`.

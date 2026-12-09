@@ -401,6 +401,16 @@ test('opt-in worktree isolation module ships in release archives and is enforced
   assert.throws(() => validatePackage(withoutWorktree), /lib\/external-worktree\.mjs/);
 });
 
+test('shared task team module ships in release archives and is enforced as required', () => {
+  const paths = new Set(bundle.files.map(f => f.path));
+  assert.equal(paths.has('lib/external-team.mjs'), true, 'bundle must include lib/external-team.mjs');
+  const withoutTeam = {
+    ...bundle,
+    files: bundle.files.filter(f => f.path !== 'lib/external-team.mjs')
+  };
+  assert.throws(() => validatePackage(withoutTeam), /lib\/external-team\.mjs/);
+});
+
 test('WebDAV runtime and locale modules are required in release archives', () => {
   const required = [
     'lib/locales/webdav.mjs',

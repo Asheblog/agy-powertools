@@ -33,6 +33,9 @@ function recordClaimFromPayload(payload) {
   const conversationId = normalizeWakeConversationId(owner ?? process.env.ANTIGRAVITY_CONVERSATION_ID);
   if (!conversationId) return;
   const { toolName, args } = matched;
+  // Team board tools are read/write helpers owned by the calling conversation:
+  // they are always allowed, and only conversation-scoped tools record an owner claim.
+  if (toolName === 'external_team_create' || toolName === 'external_team_status') return;
   const action = typeof args.action === 'string' ? args.action.trim() : '';
   if (toolName === 'external_worktree_action' && !['merge', 'discard'].includes(action)) return;
   recordOwnerClaim({

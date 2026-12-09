@@ -477,6 +477,9 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     abortExternalWorker: id => (hooks.abortExternalWorker ? hooks.abortExternalWorker(id) : Promise.resolve({ ok: true, sessionId: id, signaled: true })),
     clearExternalWorkers: opts => (hooks.clearExternalWorkers ? hooks.clearExternalWorkers(opts) : Promise.resolve({ ok: true, cleared: 0 })),
     deleteExternalWorker: id => (hooks.deleteExternalWorker ? hooks.deleteExternalWorker(id) : Promise.resolve({ ok: true, deleted: true })),
+    listExternalTeams: opts => (hooks.listExternalTeams ? hooks.listExternalTeams(opts) : Promise.resolve({ ok: true, teams: [] })),
+    getExternalTeamDetail: teamId => (hooks.getExternalTeamDetail ? hooks.getExternalTeamDetail(teamId) : Promise.resolve({ ok: false, code: 'team-not-found', error: 'Team not found' })),
+    deleteExternalTeam: teamId => (hooks.deleteExternalTeam ? hooks.deleteExternalTeam(teamId) : Promise.resolve({ ok: true, teamId, deleted: true })),
     openExternalSubagent: (id, o) => hooks.openExternalSubagent?.(id, o),
     closeExternalSubagent: () => hooks.closeExternalSubagent?.(),
     expandExternalSubagentFullscreen: hooks.expandExternalSubagentFullscreen ? id => hooks.expandExternalSubagentFullscreen(id) : undefined,
@@ -487,6 +490,7 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     setAuxPaneWidth: (w, o) => (typeof hooks.setAuxPaneWidth === 'function' ? hooks.setAuxPaneWidth(w, o) : w),
     consumeRequestedTab: () => (typeof hooks.consumeRequestedTab === 'function' ? hooks.consumeRequestedTab() : ''),
     consumeRequestedExternalSubagent: () => (typeof hooks.consumeRequestedExternalSubagent === 'function' ? hooks.consumeRequestedExternalSubagent() : ''),
+    consumeRequestedExternalTeam: () => (typeof hooks.consumeRequestedExternalTeam === 'function' ? hooks.consumeRequestedExternalTeam() : ''),
     externalReturnPath: () => (typeof hooks.externalReturnPath === 'function' ? hooks.externalReturnPath() : ''),
     returnFromPowertools: () => hooks.returnFromPowertools?.(),
     windowsDirectLauncher: () => (typeof hooks.windowsDirectLauncher === 'function' ? hooks.windowsDirectLauncher() : (hooks.windowsDirectLauncher ?? null)),
@@ -582,6 +586,7 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     renderOverviewQuota: () => { activeComponent = 'overview-quota'; hookIdx = 0; return panels.OverviewQuota(); },
     renderOverviewExternalWorkers: () => { activeComponent = 'overview-external-workers'; hookIdx = 0; return panels.OverviewExternalWorkers(); },
     renderSubagentWorkspace: (props = {}) => { activeComponent = 'subagent-workspace'; hookIdx = 0; return panels.SubagentWorkspaceView(props); },
+    renderTeamBoardView: (props = {}) => { activeComponent = 'team-board'; hookIdx = 0; return panels.TeamBoardView(props); },
     renderDockedSubagentPane: (props = {}) => { activeComponent = 'docked-subagent-pane'; hookIdx = 0; return panels.DockedSubagentPane(props); },
     renderQuotas: () => { activeComponent = 'quotas'; hookIdx = 0; return panels.Quotas(); },
     renderPricing: dashboard => { activeComponent = 'pricing'; hookIdx = 0; return panels.Pricing({ dashboard }); },
@@ -9668,4 +9673,299 @@ test('Issue #496: Overview and SubagentWorkspace demote non-running entries from
   assert.equal(ui.find(ws, 'agy-ext-subagent-stop'), null, 'Stop button must not render for stale worker');
   assert.equal(ui.find(ws, 'agy-subws-live-status'), null, 'live running indicator must not render for stale worker');
   assert.ok(ui.find(ws, 'agy-ext-subagent-send'), 'Send button must stay available when selected worker is stale');
+});
+
+const teamBoardFixture = () => ({
+  version: 1,
+  teamId: 'team_alpha',
+  title: 'Release Train',
+  goal: 'Ship the shared task board and mailbox.',
+  conversationId: 'conv-board',
+  cwd: '/repo',
+  status: 'active',
+  createdAt: 100,
+  updatedAt: 200,
+  limits: { maxMessagesPerMember: 6, maxMessageChars: 600 },
+  members: [
+    { name: 'planner', sessionId: 'sub_planner', role: 'Planner', status: 'completed', sentCount: 2, joinedAt: 110, updatedAt: 120 },
+    { name: 'builder', sessionId: '', role: 'Builder', status: 'idle', sentCount: 0, joinedAt: 111, updatedAt: 121 }
+  ],
+  tasks: [
+    { id: 't1', title: 'Draft the plan', description: '', status: 'completed', ready: false, blockedByFailed: false, blockedBy: [], writeScopes: ['docs/plan.md'], assignedTo: '', owner: 'planner', ownerSessionId: 'sub_planner', version: 1, resultSummary: 'Plan drafted and reviewed', error: '', createdAt: 110, updatedAt: 120, startedAt: 110, completedAt: 120 },
+    { id: 't2', title: 'Write host wiring', description: '', status: 'pending', ready: true, blockedByFailed: false, blockedBy: ['t1'], writeScopes: ['lib/native-host.mjs'], assignedTo: '', owner: null, ownerSessionId: null, version: 0, resultSummary: '', error: '', createdAt: 110, updatedAt: 120, startedAt: null, completedAt: null },
+    { id: 't3', title: 'Wire the sidebar', description: '', status: 'in_progress', ready: false, blockedByFailed: false, blockedBy: [], writeScopes: ['lib/native-panels.js'], assignedTo: '', owner: 'builder', ownerSessionId: '', version: 1, resultSummary: '', error: '', createdAt: 110, updatedAt: 130, startedAt: 125, completedAt: null },
+    { id: 't4', title: 'Blocked task', description: '', status: 'pending', ready: false, blockedByFailed: false, blockedBy: ['t2'], writeScopes: [], assignedTo: '', owner: null, ownerSessionId: null, version: 0, resultSummary: '', error: '', createdAt: 110, updatedAt: 120, startedAt: null, completedAt: null },
+    { id: 't5', title: 'Broken task', description: '', status: 'failed', ready: false, blockedByFailed: false, blockedBy: [], writeScopes: [], assignedTo: '', owner: null, ownerSessionId: null, version: 2, resultSummary: '', error: 'Command exited with code 1', createdAt: 110, updatedAt: 140, startedAt: 130, completedAt: 140 }
+  ],
+  messages: [
+    { id: 'msg_1', from: 'planner', to: 'builder', taskId: 't1', body: 'Plan is ready for review', createdAt: 150, readAt: null },
+    { id: 'msg_2', from: 'builder', to: 'planner', taskId: '', body: 'Acknowledged', createdAt: 160, readAt: 165 }
+  ]
+});
+
+test('OverviewExternalWorkers renders the shared task team strip with DAG progress, members, mailbox counts and opens the board', async () => {
+  const teams = [{
+    teamId: 'team_alpha',
+    title: 'Release Train',
+    goal: 'Ship the shared task board and mailbox.',
+    conversationId: 'conv-board',
+    cwd: '/repo',
+    status: 'active',
+    createdAt: 100,
+    updatedAt: 200,
+    limits: { maxMessagesPerMember: 6, maxMessageChars: 600 },
+    summary: { totalTasks: 5, pending: 2, ready: 1, blocked: 1, inProgress: 1, completed: 1, failed: 1, memberCount: 2, runningMembers: 1, messageCount: 2, unreadCount: 1 },
+    members: [
+      { name: 'planner', sessionId: 'sub_planner', role: 'Planner', status: 'running', sentCount: 2, joinedAt: 110, updatedAt: 120 },
+      { name: 'builder', sessionId: '', role: 'Builder', status: 'idle', sentCount: 0, joinedAt: 111, updatedAt: 121 }
+    ],
+    tasks: teamBoardFixture().tasks,
+    recentMessages: teamBoardFixture().messages
+  }];
+  const workers = () => ({ active: [], recent: [{ sessionId: 'sub_planner', role: 'Planner', status: 'completed', parentConversationId: 'conv-board', teamId: 'team_alpha', memberName: 'planner' }] });
+  const pendingEffects = [];
+  const opened = [];
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
+    externalWorkers: workers,
+    getExternalWorkerStatus: async () => workers(),
+    listExternalTeams: async () => ({ ok: true, teams }),
+    useEffect: fn => { pendingEffects.push(fn); },
+    openExternalSubagent: (id, opts) => opened.push({ id, opts })
+  });
+  const settle = async () => {
+    for (const fn of pendingEffects.splice(0)) { try { fn(); } catch {} }
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+  };
+
+  ui.renderOverviewExternalWorkers();
+  await settle();
+  const ov = ui.renderOverviewExternalWorkers();
+  assert.ok(ov, 'Overview section must render when teams exist');
+  assert.equal(ov.props['data-testid'], 'agy-external-overview-panel');
+
+  const strip = ui.find(ov, 'agy-external-teams-strip');
+  assert.ok(strip, 'Shared task teams strip must render');
+  const row = ui.find(strip, 'agy-external-team-row');
+  assert.ok(row, 'Team row must render');
+  assert.equal(row.props['data-team-id'], 'team_alpha');
+  assert.equal(row.props['data-status'], 'active');
+  const rowText = ui.collectText(row);
+  assert.ok(rowText.includes('Release Train'), 'team title must render');
+  assert.equal(ui.collectText(ui.find(strip, 'agy-external-teams-strip') || strip).includes('共享任务团队'), true, 'strip heading must be localized zh-CN');
+  assert.equal(ui.collectText(ui.find(row, 'agy-external-team-row-progress-team_alpha')).trim(), '1/5');
+  assert.equal(ui.collectText(ui.find(row, 'agy-external-team-row-members-team_alpha')).trim(), '2');
+  assert.equal(ui.collectText(ui.find(row, 'agy-external-team-row-messages-team_alpha')).trim(), '2');
+  assert.doesNotMatch(rowText, /[\u00b7\u2022\u2027\u30fb]/u, 'team copy must not use forbidden dots');
+
+  const workerRow = ui.find(ov, 'agy-external-worker-row-sub_planner');
+  assert.ok(workerRow);
+  assert.equal(ui.collectText(ui.find(workerRow, 'agy-external-worker-row-team-sub_planner')).trim(), 'planner');
+
+  row.props.onClick();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].id, '', 'team rows open the board without a worker session id');
+  assert.equal(opened[0].opts.teamId, 'team_alpha');
+});
+
+test('OverviewExternalWorkers stays byte-for-byte unchanged when no teams exist or the team bridge is absent', async () => {
+  const workerStatus = { active: [], recent: [{ sessionId: 'sub_done', role: 'Reviewer', status: 'completed', parentConversationId: 'conv-empty' }] };
+  const pendingEffects = [];
+  const emptyTeamsUi = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
+    externalWorkers: () => workerStatus,
+    getExternalWorkerStatus: async () => workerStatus,
+    listExternalTeams: async () => ({ ok: true, teams: [] }),
+    useEffect: fn => { pendingEffects.push(fn); }
+  });
+  emptyTeamsUi.renderOverviewExternalWorkers();
+  for (const fn of pendingEffects.splice(0)) { try { fn(); } catch {} }
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  const emptyTree = emptyTeamsUi.renderOverviewExternalWorkers();
+  assert.ok(emptyTree);
+  assert.equal(emptyTeamsUi.find(emptyTree, 'agy-external-teams-strip'), null, 'no teams means no strip');
+  assert.equal(emptyTeamsUi.find(emptyTree, 'agy-external-team-row'), null);
+  assert.ok(emptyTeamsUi.find(emptyTree, 'agy-external-worker-row-sub_done'), 'worker list must still render');
+
+  const legacyWorkerStatus = { active: [], recent: [{ sessionId: 'sub_legacy', role: 'Reviewer', status: 'completed', parentConversationId: 'conv-legacy' }] };
+  const legacyUi = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
+    externalWorkers: () => legacyWorkerStatus,
+    getExternalWorkerStatus: async () => legacyWorkerStatus
+  });
+  const legacyTree = legacyUi.renderOverviewExternalWorkers();
+  assert.ok(legacyTree);
+  assert.equal(legacyUi.find(legacyTree, 'agy-external-teams-strip'), null);
+  assert.ok(legacyUi.find(legacyTree, 'agy-external-worker-row-sub_legacy'));
+
+  const offUi = createPanelHarness(null, { enabled: true, externalSubagents: false }, {
+    externalWorkers: () => ({ active: [], recent: [] }),
+    listExternalTeams: async () => ({ ok: true, teams: [{ teamId: 'team_x', title: 'X', tasks: [], members: [], messages: [] }] })
+  });
+  assert.equal(offUi.renderOverviewExternalWorkers(), null);
+});
+
+test('TeamBoardView renders the DAG task board, member quota click-through and the point-to-point mailbox', () => {
+  const selected = [];
+  const refreshed = [];
+  const deleted = [];
+  const closed = [];
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' });
+  const tree = ui.renderTeamBoardView({
+    team: teamBoardFixture(),
+    loading: false,
+    error: '',
+    onRefresh: teamId => refreshed.push(teamId),
+    onDelete: teamId => deleted.push(teamId),
+    onSelectWorker: sessionId => selected.push(sessionId),
+    onClose: () => closed.push(true)
+  });
+
+  assert.equal(tree.props['data-testid'], 'agy-team-board');
+  assert.equal(tree.props['data-team-id'], 'team_alpha');
+
+  const header = ui.find(tree, 'agy-team-board-header');
+  assert.ok(header);
+  assert.equal(ui.collectText(ui.find(header, 'agy-team-board-title')).trim(), 'Release Train');
+  assert.equal(ui.collectText(ui.find(header, 'agy-team-board-goal')).trim(), 'Ship the shared task board and mailbox.');
+  assert.equal(ui.collectText(ui.find(header, 'agy-team-board-progress')).trim(), '1/5');
+  assert.equal(ui.collectText(ui.find(header, 'agy-team-board-status')).trim(), '进行中');
+  ui.find(header, 'agy-team-board-refresh').props.onClick();
+  assert.deepEqual(refreshed, ['team_alpha']);
+  assert.equal(ui.find(header, 'agy-team-board-delete').props.disabled, false, 'delete is enabled while no member runs');
+  ui.find(header, 'agy-team-board-delete').props.onClick();
+  assert.deepEqual(deleted, ['team_alpha']);
+  ui.find(header, 'agy-team-board-close').props.onClick();
+  assert.deepEqual(closed, [true]);
+
+  const members = ui.find(tree, 'agy-team-members');
+  assert.ok(members);
+  const planner = ui.find(members, 'agy-team-member-planner');
+  assert.ok(planner);
+  assert.equal(planner.props['data-clickable'], 'true');
+  assert.equal(ui.collectText(ui.find(members, 'agy-team-member-quota-planner')).trim(), '2/6');
+  assert.ok(ui.collectText(planner).includes('已完成'));
+  planner.props.onClick();
+  assert.deepEqual(selected, ['sub_planner']);
+  const builder = ui.find(members, 'agy-team-member-builder');
+  assert.equal(builder.props['data-clickable'], 'false', 'member without a sessionId must not be clickable');
+  builder.props.onClick();
+  assert.deepEqual(selected, ['sub_planner'], 'non-clickable member must not invoke onSelectWorker');
+  assert.equal(ui.collectText(ui.find(members, 'agy-team-member-quota-builder')).trim(), '0/6');
+
+  const tasksSection = ui.find(tree, 'agy-team-tasks');
+  assert.ok(tasksSection);
+  const cards = ui.findAll(tree, n => n.props && n.props['data-testid'] === 'agy-team-task-card');
+  assert.equal(cards.length, 5);
+  assert.deepEqual(cards.map(card => card.props['data-task-id']), ['t1', 't2', 't3', 't4', 't5']);
+  assert.deepEqual(cards.map(card => card.props['data-status']), ['completed', 'ready', 'in_progress', 'blocked', 'failed']);
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-status-t1')).trim(), '已完成');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-status-t2')).trim(), '就绪');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-status-t3')).trim(), '进行中');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-status-t4')).trim(), '已阻塞');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-status-t5')).trim(), '已失败');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-owner-t1')).trim(), 'planner');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-owner-t3')).trim(), 'builder');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-blockedby-t2-0')).trim(), '依赖任务 t1');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-scope-t1-0')).trim(), 'docs/plan.md');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-scope-t2-0')).trim(), 'lib/native-host.mjs');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-result-t1')).trim(), 'Plan drafted and reviewed');
+  assert.equal(ui.collectText(ui.find(tasksSection, 'agy-team-task-error-t5')).trim(), 'Command exited with code 1');
+  assert.equal(ui.find(tasksSection, 'agy-team-task-result-t5'), null, 'failed tasks show the error instead of the result');
+
+  const mailbox = ui.find(tree, 'agy-team-mailbox');
+  assert.ok(mailbox);
+  const rows = ui.findAll(mailbox, n => n.props && n.props['data-testid'] === 'agy-team-message-row');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].props['data-unread'], 'true');
+  assert.equal(rows[1].props['data-unread'], 'false');
+  assert.ok(ui.collectText(rows[0]).includes('planner -> builder'));
+  assert.ok(ui.collectText(rows[0]).includes('Plan is ready for review'));
+  assert.ok(ui.collectText(rows[0]).includes('t1'));
+  assert.ok(ui.collectText(ui.find(rows[0], 'agy-team-message-unread')).includes('未读消息'));
+  assert.ok(ui.collectText(ui.find(rows[1], 'agy-team-message-read')).includes('已读消息'));
+  assert.ok(ui.collectText(rows[1]).includes('builder -> planner'));
+  assert.doesNotMatch(ui.collectText(tree), /[\u00b7\u2022\u2027\u30fb]/u, 'team board copy must not use forbidden dots');
+});
+
+test('TeamBoardView disables delete while a member runs, and renders clean empty, loading and error states', () => {
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' });
+  const deleted = [];
+  const running = teamBoardFixture();
+  running.members[0].status = 'running';
+  const busyTree = ui.renderTeamBoardView({ team: running, onDelete: teamId => deleted.push(teamId) });
+  const deleteBtn = ui.find(busyTree, 'agy-team-board-delete');
+  assert.equal(deleteBtn.props.disabled, true, 'delete must be disabled while a member runs');
+  deleteBtn.props.onClick();
+  assert.deepEqual(deleted, [], 'disabled delete must not fire onDelete');
+  assert.equal(ui.collectText(ui.find(busyTree, 'agy-team-members-running')).trim(), '1');
+  assert.ok(ui.collectText(ui.find(busyTree, 'agy-team-member-planner')).includes('运行中'));
+
+  const emptyTeam = { teamId: 'team_empty', title: 'Empty Team', goal: '', status: 'active', limits: { maxMessagesPerMember: 4 }, members: [], tasks: [], messages: [] };
+  const emptyTree = ui.renderTeamBoardView({ team: emptyTeam });
+  assert.ok(ui.find(emptyTree, 'agy-team-members-empty'));
+  assert.ok(ui.find(emptyTree, 'agy-team-tasks-empty'));
+  assert.ok(ui.find(emptyTree, 'agy-team-mailbox-empty'));
+  assert.equal(ui.find(emptyTree, 'agy-team-task-card'), null);
+  assert.equal(ui.find(emptyTree, 'agy-team-message-row'), null);
+  assert.equal(ui.collectText(ui.find(emptyTree, 'agy-team-board-progress')).trim(), '0/0');
+
+  const loadingTree = ui.renderTeamBoardView({ team: null, loading: true });
+  assert.ok(ui.find(loadingTree, 'agy-team-board-loading'));
+  assert.equal(ui.find(loadingTree, 'agy-team-tasks'), null, 'tasks must not render before the snapshot arrives');
+  const errorTree = ui.renderTeamBoardView({ team: null, loading: false, error: 'Team service unavailable' });
+  assert.equal(ui.collectText(ui.find(errorTree, 'agy-team-board-error')).trim(), 'Team service unavailable');
+  assert.equal(ui.find(errorTree, 'agy-team-board-loading'), null);
+});
+
+test('SubagentWorkspaceView adds a Tasks board / Workers switch only when shared task teams exist', async () => {
+  const teams = [{
+    teamId: 'team_alpha',
+    title: 'Release Train',
+    goal: 'Ship it',
+    status: 'active',
+    limits: { maxMessagesPerMember: 6, maxMessageChars: 600 },
+    members: [],
+    tasks: teamBoardFixture().tasks,
+    recentMessages: teamBoardFixture().messages
+  }];
+  const workerStatus = { active: [], recent: [{ sessionId: 'sub_planner', role: 'Planner', status: 'completed', parentConversationId: '' }] };
+  const pendingEffects = [];
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
+    externalWorkers: () => workerStatus,
+    getExternalWorkerStatus: async () => workerStatus,
+    getExternalWorkerDetail: async () => ({ ok: true, session: null }),
+    listExternalTeams: async () => ({ ok: true, teams }),
+    getExternalTeamDetail: async teamId => ({ ok: true, teamId, team: teams[0] }),
+    useEffect: fn => { pendingEffects.push(fn); }
+  });
+  const settle = async () => {
+    for (const fn of pendingEffects.splice(0)) { try { fn(); } catch {} }
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+  };
+
+  ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  await settle();
+  const tree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  const switchEl = ui.find(tree, 'agy-subws-pane-switch');
+  assert.ok(switchEl, 'pane switch must render once teams exist');
+  assert.equal(ui.find(tree, 'agy-subws-pane-teams').props['aria-pressed'], false, 'Workers is the default pane');
+  assert.equal(ui.find(tree, 'agy-subws-pane-workers').props['aria-pressed'], true);
+  assert.equal(ui.find(tree, 'agy-team-board'), null, 'team board must not render on the workers pane');
+  ui.find(tree, 'agy-subws-pane-teams').props.onClick();
+  await settle();
+  const teamTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  assert.equal(ui.find(teamTree, 'agy-subws-pane-teams').props['aria-pressed'], true);
+  assert.ok(ui.find(teamTree, 'agy-team-board'), 'team board renders on the tasks pane');
+  assert.equal(ui.collectText(ui.find(teamTree, 'agy-subws-title')).trim(), 'Release Train', 'header title follows the team');
+
+  const legacyUi = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
+    externalWorkers: () => workerStatus,
+    getExternalWorkerStatus: async () => workerStatus,
+    getExternalWorkerDetail: async () => ({ ok: true, session: null })
+  });
+  const legacyTree = legacyUi.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  assert.equal(legacyUi.find(legacyTree, 'agy-subws-pane-switch'), null, 'no switch when no teams exist');
+  assert.equal(legacyUi.find(legacyTree, 'agy-team-board'), null);
+  assert.equal(legacyUi.collectText(legacyUi.find(legacyTree, 'agy-subws-title')).trim(), 'Planner');
 });

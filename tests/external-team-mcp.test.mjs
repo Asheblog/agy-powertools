@@ -1,0 +1,366 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createExternalAgentService } from '../lib/external-agent.mjs';
+import { createExternalAgentMcpServer, TOOLS } from '../scripts/external-agent-mcp.mjs';
+
+function makeDataDir(prefix = 'agy-team-mcp-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+  writeFileSync(join(dir, 'ai-providers.json'), JSON.stringify({
+    providers: [{
+      id: 'prov_team',
+      name: 'Team Fixture',
+      protocol: 'openai',
+      baseUrl: 'https://api.example.invalid/v1',
+      apiKey: 'sk-team',
+      models: ['gpt-team']
+    }]
+  }), 'utf8');
+  return dir;
+}
+
+function makeProviderStore() {
+  const provider = { id: 'prov_team', name: 'Team Fixture', protocol: 'openai', baseUrl: 'https://api.example.invalid/v1', apiKey: 'sk-team', models: ['gpt-team'] };
+  return {
+    list: () => [provider],
+    get: id => (id === provider.id ? provider : null),
+    resolveModel: ref => {
+      const [id, model] = String(ref).split('::');
+      if (id !== provider.id) return { ok: false, code: 'provider-not-found', error: 'Not found' };
+      return { ok: true, provider: { id, name: provider.name, protocol: 'openai' }, protocol: 'openai', baseUrl: provider.baseUrl, apiKey: provider.apiKey, model };
+    },
+    resolveModelAsync: async ref => makeProviderStore().resolveModel(ref)
+  };
+}
+
+async function callTool(mcp, name, args = {}) {
+  const result = await mcp.handleToolCall({ name, arguments: args });
+  return { isError: result.isError, payload: JSON.parse(result.content[0].text) };
+}
+
+test('MCP exposes the two team tools with the documented schemas', () => {
+  const names = TOOLS.map(tool => tool.name);
+  assert.deepEqual(names, [
+    'external_list_workers',
+    'external_ask',
+    'external_worker_run',
+    'external_wait_workers',
+    'external_stop_worker',
+    'external_worktree_action',
+    'external_team_create',
+    'external_team_status'
+  ]);
+
+  const create = TOOLS.find(tool => tool.name === 'external_team_create');
+  assert.deepEqual(create.inputSchema.required, ['title', 'tasks']);
+  assert.equal(create.inputSchema.properties.title.type, 'string');
+  assert.equal(create.inputSchema.properties.goal.type, 'string');
+  assert.equal(create.inputSchema.properties.cwd.type, 'string');
+  assert.equal(create.inputSchema.properties.parentConversationId.type, 'string');
+  assert.equal(create.inputSchema.properties.tasks.type, 'array');
+  assert.equal(create.inputSchema.properties.tasks.minItems, 1);
+  assert.equal(create.inputSchema.properties.tasks.maxItems, 64);
+  assert.deepEqual(create.inputSchema.properties.tasks.items.required, ['id', 'title']);
+  for (const key of ['id', 'title', 'description', 'blockedBy', 'writeScopes', 'assignedTo']) {
+    assert.ok(create.inputSchema.properties.tasks.items.properties[key], `task schema must expose ${key}`);
+  }
+  assert.equal(create.inputSchema.properties.maxMessagesPerMember.type, 'integer');
+  assert.equal(create.inputSchema.properties.maxMessageChars.type, 'integer');
+  assert.equal(create.inputSchema.additionalProperties, false);
+
+  const status = TOOLS.find(tool => tool.name === 'external_team_status');
+  assert.deepEqual(status.inputSchema.properties.action.enum, ['status', 'delete']);
+  for (const key of ['teamId', 'conversationId', 'includeUnscoped']) {
+    assert.ok(status.inputSchema.properties[key], `status schema must expose ${key}`);
+  }
+  assert.equal(status.inputSchema.additionalProperties, false);
+
+  const run = TOOLS.find(tool => tool.name === 'external_worker_run');
+  assert.equal(run.inputSchema.properties.teamId.type, 'string');
+  assert.equal(run.inputSchema.properties.memberName.type, 'string');
+  assert.match(run.inputSchema.properties.teamId.description, /Direct-API/);
+});
+
+test('external_team_create builds a validated board, and external_team_status inspects, lists, and deletes', async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const service = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+
+  const created = await callTool(mcp, 'external_team_create', {
+    title: 'Release train',
+    goal: 'Land both modules',
+    cwd: dataDir,
+    parentConversationId: 'conv-team-mcp',
+    tasks: [
+      { id: 't1', title: 'Module A', writeScopes: ['lib/a.mjs'] },
+      { id: 't2', title: 'Module B', blockedBy: ['t1'], writeScopes: ['lib/b.mjs'], assignedTo: 'beta' }
+    ],
+    maxMessagesPerMember: 4,
+    maxMessageChars: 200
+  });
+  assert.equal(created.isError, false, created.payload.error);
+  assert.equal(created.payload.ok, true);
+  assert.match(created.payload.teamId, /^team_[A-Za-z0-9]+$/);
+  assert.equal(created.payload.team.conversationId, 'conv-team-mcp');
+  assert.equal(created.payload.team.cwd, dataDir);
+  assert.deepEqual(created.payload.team.limits, { maxMessagesPerMember: 4, maxMessageChars: 200 });
+  assert.equal(created.payload.summary.totalTasks, 2);
+  assert.equal(created.payload.summary.ready, 1);
+  assert.equal(created.payload.summary.blocked, 1);
+  assert.match(created.payload.message, /external_worker_run/);
+  const teamId = created.payload.teamId;
+
+  const detail = await callTool(mcp, 'external_team_status', { teamId });
+  assert.equal(detail.payload.ok, true);
+  assert.equal(detail.payload.teamId, teamId);
+  assert.deepEqual(detail.payload.team.tasks.map(task => [task.id, task.status, task.ready]), [
+    ['t1', 'pending', true],
+    ['t2', 'pending', false]
+  ]);
+  assert.equal(detail.payload.team.tasks[1].blockedByFailed, false);
+  assert.deepEqual(detail.payload.summary, {
+    totalTasks: 2,
+    pending: 2,
+    ready: 1,
+    blocked: 1,
+    inProgress: 0,
+    completed: 0,
+    failed: 0,
+    memberCount: 0,
+    runningMembers: 0,
+    messageCount: 0,
+    unreadCount: 0
+  });
+
+  // Listing returns the team with its owning conversation.
+  const listed = await callTool(mcp, 'external_team_status', {});
+  assert.equal(listed.payload.ok, true);
+  assert.equal(listed.payload.teams.length, 1);
+  assert.equal(listed.payload.teams[0].teamId, teamId);
+  assert.equal(listed.payload.teams[0].summary.totalTasks, 2);
+  assert.deepEqual(listed.payload.teams[0].tasks.map(task => task.id), ['t1', 't2']);
+
+  const scoped = await callTool(mcp, 'external_team_status', { conversationId: 'conv-team-mcp' });
+  assert.deepEqual(scoped.payload.teams.map(entry => entry.teamId), [teamId]);
+  const otherScoped = await callTool(mcp, 'external_team_status', { conversationId: 'conv-other' });
+  assert.deepEqual(otherScoped.payload.teams, []);
+
+  // Unknown team and invalid ids are surfaced cleanly.
+  const missing = await callTool(mcp, 'external_team_status', { teamId: 'team_missing' });
+  assert.equal(missing.isError, true);
+  assert.equal(missing.payload.code, 'team-not-found');
+  const invalidTeam = await callTool(mcp, 'external_team_status', { teamId: '../escape' });
+  assert.equal(invalidTeam.payload.code, 'invalid-team-id');
+
+  const badAction = await callTool(mcp, 'external_team_status', { action: 'explode' });
+  assert.equal(badAction.payload.code, 'invalid-action');
+  const deleteWithoutId = await callTool(mcp, 'external_team_status', { action: 'delete' });
+  assert.equal(deleteWithoutId.payload.code, 'team-id-required');
+
+  const removed = await callTool(mcp, 'external_team_status', { teamId, action: 'delete' });
+  assert.equal(removed.payload.ok, true);
+  assert.equal(removed.payload.deleted, true);
+  assert.equal((await callTool(mcp, 'external_team_status', { teamId })).payload.code, 'team-not-found');
+  assert.deepEqual((await callTool(mcp, 'external_team_status', {})).payload.teams, []);
+});
+
+test('external_team_create rejects duplicate ids, unknown dependencies, and cycles over MCP', async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const service = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+
+  const duplicate = await callTool(mcp, 'external_team_create', {
+    title: 'Dup', tasks: [{ id: 'a', title: 'A' }, { id: 'a', title: 'A2' }]
+  });
+  assert.equal(duplicate.isError, true);
+  assert.equal(duplicate.payload.code, 'duplicate-task-id');
+
+  const unknown = await callTool(mcp, 'external_team_create', {
+    title: 'Unknown', tasks: [{ id: 'a', title: 'A', blockedBy: ['ghost'] }]
+  });
+  assert.equal(unknown.payload.code, 'unknown-dependency');
+
+  const cyclic = await callTool(mcp, 'external_team_create', {
+    title: 'Cycle',
+    tasks: [{ id: 'a', title: 'A', blockedBy: ['b'] }, { id: 'b', title: 'B', blockedBy: ['a'] }]
+  });
+  assert.equal(cyclic.payload.code, 'cyclic-dependency');
+
+  const missingTasks = await callTool(mcp, 'external_team_create', { title: 'Empty' });
+  assert.equal(missingTasks.payload.code, 'tasks-required');
+
+  assert.deepEqual((await callTool(mcp, 'external_team_status', {})).payload.teams, []);
+});
+
+test('external_team tools respect the disabled Settings state', async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: false }), 'utf8');
+  const service = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+
+  const disabledCreate = await callTool(mcp, 'external_team_create', {
+    title: 'Nope', tasks: [{ id: 't1', title: 'A' }]
+  });
+  assert.equal(disabledCreate.isError, true);
+  assert.equal(disabledCreate.payload.code, 'disabled');
+  assert.match(disabledCreate.payload.error, /disabled in Settings/);
+
+  // The service-level methods are gated too.
+  assert.equal(service.createTeam({ title: 'Nope', tasks: [{ id: 't1', title: 'A' }] }).code, 'disabled');
+  assert.equal(service.sendTeamMessage({ teamId: 'team_any', from: 'a', to: 'b', body: 'x' }).code, 'disabled');
+  // Read paths stay available so the UI can still show existing teams.
+  assert.deepEqual(service.listTeams(), { ok: true, teams: [] });
+  assert.equal(service.getTeamStatus({ teamId: 'team_any' }).code, 'team-not-found');
+});
+
+test('external_worker_run forwards teamId and memberName and rejects non Direct-API targets', async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  const seen = [];
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async callOpts => {
+      seen.push({
+        tools: callOpts.tools.map(tool => tool.name),
+        system: String(callOpts.system || '')
+      });
+      return { ok: true, text: 'Worker done.', toolCalls: [] };
+    }
+  });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+
+  const created = await callTool(mcp, 'external_team_create', {
+    title: 'Forwarding', cwd: dataDir, tasks: [{ id: 't1', title: 'Only task' }]
+  });
+  const teamId = created.payload.teamId;
+
+  const launched = await callTool(mcp, 'external_worker_run', {
+    prompt: 'Do the only task',
+    cwd: dataDir,
+    teamId,
+    memberName: 'delta',
+    waitMs: 30_000
+  });
+  assert.equal(launched.payload.ok, true, launched.payload.error);
+  assert.equal(launched.payload.teamId, teamId);
+  assert.equal(launched.payload.memberName, 'delta');
+  assert.equal(seen.length >= 1, true);
+  assert.ok(seen[0].tools.includes('team_claim_task'));
+  assert.ok(seen[0].tools.includes('team_wait_for_update'));
+  assert.ok(seen[0].tools.includes('read_file'));
+  assert.match(seen[0].system, new RegExp(`member delta`));
+  assert.match(seen[0].system, /team_claim_task/);
+  assert.match(seen[0].system, /team_wait_for_update/);
+
+  const sessionDetail = service.getSessionDetail({ sessionId: launched.payload.sessionId });
+  assert.equal(sessionDetail.session.teamId, teamId);
+  assert.equal(sessionDetail.session.memberName, 'delta');
+  const liveStatus = service.getWorkerStatus({ sessionId: launched.payload.sessionId });
+  assert.equal(liveStatus.worker.teamId, teamId);
+  assert.equal(liveStatus.worker.memberName, 'delta');
+
+  // A follow-up keeps the team linkage from the persisted session record.
+  const followUp = await callTool(mcp, 'external_worker_run', {
+    sessionId: launched.payload.sessionId,
+    prompt: 'Continue',
+    cwd: dataDir,
+    waitMs: 30_000
+  });
+  assert.equal(followUp.payload.ok, true, followUp.payload.error);
+  assert.equal(followUp.payload.memberName, 'delta');
+
+  // Unknown teams are rejected before a worker starts.
+  const unknownTeam = await callTool(mcp, 'external_worker_run', {
+    prompt: 'Do work', cwd: dataDir, teamId: 'team_missing', memberName: 'delta'
+  });
+  assert.equal(unknownTeam.isError, true);
+  assert.equal(unknownTeam.payload.code, 'team-not-found');
+
+  const invalidTeam = await callTool(mcp, 'external_worker_run', {
+    prompt: 'Do work', cwd: dataDir, teamId: '../nope', memberName: 'delta'
+  });
+  assert.equal(invalidTeam.payload.code, 'invalid-team-id');
+
+  // Native CLI targets cannot join a shared task team. Model override must be
+  // enabled so the explicit codex:: target is not locked back to the Direct-API default.
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write',
+    externalAllowModelOverride: true
+  }), 'utf8');
+  const nativeService = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  const nativeMcp = createExternalAgentMcpServer({ service: nativeService, dataDir, env: {} });
+  const nativeTeam = await callTool(nativeMcp, 'external_worker_run', {
+    target: 'codex::default', prompt: 'Do work', cwd: dataDir, teamId, memberName: 'epsilon'
+  });
+  assert.equal(nativeTeam.isError, true);
+  assert.equal(nativeTeam.payload.code, 'team-direct-api-only');
+  assert.match(nativeTeam.payload.error, /Direct-API/);
+  // The team was never mutated by the rejected launch.
+  assert.deepEqual(
+    nativeService.getTeamStatus({ teamId }).team.members.map(member => member.name),
+    ['delta']
+  );
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  // Without teamId the worker keeps the plain workspace tool list.
+  seen.length = 0;
+  const plain = await callTool(mcp, 'external_worker_run', {
+    prompt: 'Plain work', cwd: dataDir, waitMs: 30_000
+  });
+  assert.equal(plain.payload.ok, true, plain.payload.error);
+  assert.equal(plain.payload.teamId, undefined);
+  assert.deepEqual(seen[0].tools, ['list_dir', 'glob_files', 'search_files', 'read_file', 'edit_file', 'write_file']);
+  assert.equal(/Shared Task Team protocol/.test(seen[0].system), false);
+});
+
+test('a member name defaults from the role slug when teamId is set but memberName is omitted', async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const seen = [];
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async callOpts => {
+      seen.push(String(callOpts.system || ''));
+      return { ok: true, text: 'Done.', toolCalls: [] };
+    }
+  });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+
+  const created = await callTool(mcp, 'external_team_create', {
+    title: 'Slug', cwd: dataDir, tasks: [{ id: 't1', title: 'Only task' }]
+  });
+  const launched = await callTool(mcp, 'external_worker_run', {
+    prompt: 'Do it',
+    cwd: dataDir,
+    role: 'Interface Builder',
+    teamId: created.payload.teamId,
+    waitMs: 30_000
+  });
+  assert.equal(launched.payload.ok, true, launched.payload.error);
+  assert.equal(launched.payload.memberName, 'Interface-Builder');
+  assert.match(seen[0], /as member Interface-Builder/);
+  const team = service.getTeamStatus({ teamId: created.payload.teamId });
+  assert.deepEqual(team.team.members.map(member => member.name), ['Interface-Builder']);
+});

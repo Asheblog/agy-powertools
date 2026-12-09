@@ -710,6 +710,135 @@ test('attribute localization preserves dynamic React title/placeholder updates w
 
 import { getLocalePack, SUPPORTED_LANGUAGES } from '../lib/locales/index.mjs';
 
+test('Shared Task Team board and mailbox UI strings localize cleanly across all 13 languages without forbidden dots', () => {
+  const source = readFileSync('lib/native-i18n.js', 'utf8');
+  const document = { nodeType: 9, createTreeWalker: () => ({ nextNode: () => null }), querySelectorAll: () => [] };
+  const context = vm.createContext({
+    document, NodeFilter: { SHOW_TEXT: 4 }, __agyToZhTw: toZhTw,
+    MutationObserver: class { observe() {} disconnect() {} }
+  });
+  vm.runInContext(source, context);
+  const { uiText } = context.__agyI18n;
+  const forbiddenDot = /[\u00b7\u2022\u2027\u30fb]/u;
+  const panelsSource = readFileSync('lib/native-panels.js', 'utf8');
+
+  const pairs = [
+    ['共享任务团队', 'Shared task teams'],
+    ['团队看板', 'Team board'],
+    ['刷新团队看板', 'Refresh team board'],
+    ['删除团队', 'Delete team'],
+    ['团队目标', 'Team goal'],
+    ['团队成员', 'Team members'],
+    ['共享任务板', 'Shared task board'],
+    ['点对点信箱', 'Point-to-point mailbox'],
+    ['暂无消息', 'No messages yet'],
+    ['写入范围', 'Write scopes'],
+    ['依赖任务', 'Blocked by'],
+    ['负责人', 'Owner'],
+    ['无负责人', 'No owner'],
+    ['暂无任务', 'No tasks yet'],
+    ['暂无成员', 'No members yet'],
+    ['正在加载团队看板…', 'Loading team board…'],
+    ['团队看板加载失败', 'Failed to load team board'],
+    ['结果摘要', 'Result summary'],
+    ['跳转到成员会话', 'Jump to member transcript'],
+    ['成员运行中时无法删除团队', 'Cannot delete a team while members are running'],
+    ['成员配额', 'Member quota'],
+    ['未读消息', 'Unread message'],
+    ['已读消息', 'Message read'],
+    ['任务板', 'Tasks board'],
+    ['子智能体', 'Workers'],
+    ['打开团队看板', 'Open team board'],
+    ['就绪', 'Task ready'],
+    ['已阻塞', 'Task blocked'],
+    ['进行中', 'Task in progress'],
+    ['已完成', 'Task completed'],
+    ['已失败', 'Task failed'],
+    ['待处理', 'Task pending'],
+    ['运行中', 'Member running'],
+    ['空闲', 'Member idle'],
+    ['团队面板', 'Team panel'],
+    ['关闭团队看板', 'Close team board'],
+    ['删除团队失败', 'Could not delete the team'],
+    ['团队任务进度', 'Team task progress'],
+    ['运行中成员', 'Running members']
+  ];
+
+  // Every team label must be a genuine text() pair inside native-panels.js.
+  for (const [zh, en] of pairs) {
+    assert.ok(
+      panelsSource.includes(`text('${zh}','${en}')`) || panelsSource.includes(`subLabel('${zh}','${en}')`),
+      `native-panels.js must contain a text() pair for ${en}`
+    );
+  }
+  assert.equal(SUPPORTED_LANGUAGES.length, 13);
+  assert.doesNotMatch(panelsSource, forbiddenDot, 'native-panels.js must not contain middle dots');
+
+  for (const [zh, en] of pairs) {
+    const tw = toZhTw(zh);
+    assert.doesNotMatch(zh, forbiddenDot);
+    assert.doesNotMatch(tw, forbiddenDot);
+    assert.doesNotMatch(en, forbiddenDot);
+    assert.equal(uiText(zh, en, 'zh-CN'), zh);
+    assert.equal(uiText(zh, en, 'zh-TW'), tw);
+    assert.equal(uiText(zh, en, 'en'), en);
+  }
+
+  for (const language of SUPPORTED_LANGUAGES) {
+    const pack = getLocalePack(language);
+    context.__agyLocalePack = pack;
+    for (const [zh, en] of pairs) {
+      const translated = uiText(zh, en, language);
+      assert.ok(translated && translated.trim(), `${language}: missing translation for ${en}`);
+      assert.doesNotMatch(translated, forbiddenDot, `${language}: forbidden dot in ${en}`);
+      if (language === 'zh-TW') {
+        // zh-TW converts the zh-CN copy; never leak simplified glyphs back through.
+        assert.equal(translated, toZhTw(zh), `zh-TW mismatch for ${en}`);
+      } else if (language !== 'en' && language !== 'zh-CN') {
+        assert.ok(pack, `${language}: expected a locale pack`);
+        assert.ok(
+          Object.hasOwn(pack.uiEntries, en),
+          `${language}: missing uiEntries[${en}]`
+        );
+        assert.equal(translated, pack.uiEntries[en], `${language}: uiText mismatch for ${en}`);
+        assert.notEqual(translated, en, `${language}: untranslated ${en}`);
+        if (language !== 'ja') {
+          assert.doesNotMatch(translated, /[\u4e00-\u9fff]/u, `${language}: CJK leak in ${en}`);
+        }
+      }
+    }
+  }
+});
+
+test('every Shared Task Team UI key is present in the wave4 locale module across all 10 packs', async () => {
+  const { wave4UiEntries } = await import('../lib/locales/wave4.mjs');
+  const keys = [
+    'Shared task teams', 'Team board', 'Refresh team board', 'Delete team', 'Team goal',
+    'Team members', 'Shared task board', 'Point-to-point mailbox', 'No messages yet', 'Write scopes',
+    'Blocked by', 'Owner', 'No owner', 'No tasks yet', 'No members yet', 'Loading team board…',
+    'Failed to load team board', 'Result summary', 'Jump to member transcript',
+    'Cannot delete a team while members are running', 'Member quota', 'Unread message', 'Message read',
+    'Tasks board', 'Workers', 'Open team board', 'Task ready', 'Task blocked', 'Task in progress',
+    'Task completed', 'Task failed', 'Task pending', 'Member running', 'Member idle', 'Team panel',
+    'Close team board', 'Could not delete the team', 'Team task progress', 'Running members'
+  ];
+  const packs = ['fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'pt-BR', 'tr', 'th'];
+  const forbiddenDot = /[\u00b7\u2022\u2027\u30fb]/u;
+  for (const language of packs) {
+    const entries = wave4UiEntries(language);
+    assert.ok(Object.keys(entries).length > 0, `${language}: empty wave4 payload`);
+    for (const key of keys) {
+      const value = entries[key];
+      assert.ok(typeof value === 'string' && value.trim(), `${language}: missing wave4 key ${key}`);
+      assert.notEqual(value, key, `${language}: untranslated wave4 key ${key}`);
+      assert.doesNotMatch(value, forbiddenDot, `${language}: forbidden dot in ${key}`);
+      if (language !== 'ja') {
+        assert.doesNotMatch(value, /[\u4e00-\u9fff]/u, `${language}: CJK leak in ${key}`);
+      }
+    }
+  }
+});
+
 test('external subagent proxy toggle copy is available in all 13 locales', () => {
   const title = 'External subagents inherit the application proxy';
   const body = 'When off, newly launched external subagents stop inheriting the Powertools proxy. They keep any explicitly configured proxy and otherwise use the system proxy or default network behavior.';

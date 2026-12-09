@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { serveRuntime, runtimeRecords } from '../lib/runtime-control.mjs';
 import {
   buildSafeWakeupEnvelope,
+  canonicalToolName,
   consumeOwnerClaim,
   createOrUpdateBatch,
   evaluateBatchWakeup,
@@ -82,11 +83,21 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
       'mcp_agy-powertools_external_external_worker_run',
       'external_wait_workers',
       'external_stop_worker',
-      'external_worktree_action'
+      'external_worktree_action',
+      'external_team_create',
+      'external_team_status',
+      'mcp__agy-powertools_external__external_team_create',
+      'mcp_agy-powertools_external_external_team_status'
     ]) {
       assert.match(name, matcherRe);
     }
-    for (const name of ['run_command', 'mcp__other__read_file', 'external_worker_run_backup']) {
+    for (const name of [
+      'run_command',
+      'mcp__other__read_file',
+      'external_worker_run_backup',
+      'external_team_create_backup',
+      'external_team_status_backup'
+    ]) {
       assert.doesNotMatch(name, matcherRe);
     }
     assert.equal(wakeHook.PreToolUse[0].hooks[0].command, 'node ./scripts/external-worker-hook.mjs');
@@ -164,6 +175,35 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
     assert.equal(claimsFile.claims[2].promptHash, hashPrompt('Flat payload'));
     assert.equal(claimsFile.claims[3].conversationId, 'conv-cascade');
     assert.equal(claimsFile.claims[3].sessionId, 'ext_abc1');
+
+    // Team board tools are recognized by the canonicalizer, matched by the hook
+    // matcher, and allowed without recording an owner claim.
+    assert.equal(canonicalToolName('external_team_create'), 'external_team_create');
+    assert.equal(canonicalToolName('external_team_status'), 'external_team_status');
+    assert.equal(canonicalToolName('mcp__agy-powertools_external__external_team_create'), 'external_team_create');
+    assert.equal(canonicalToolName('external_team_create_backup'), '');
+    const claimsBeforeTeam = JSON.parse(readFileSync(claimPath, 'utf8')).claims.length;
+    for (const payload of [
+      {
+        conversationId: 'conv-team-a',
+        toolCall: {
+          id: 'tc_team_1',
+          name: 'mcp__agy-powertools_external__external_team_create',
+          args: { title: 'Team', tasks: [{ id: 't1', title: 'A' }], cwd: '/workspace/app' }
+        }
+      },
+      {
+        conversationId: 'conv-team-b',
+        toolCall: {
+          id: 'tc_team_2',
+          name: 'call_mcp_tool',
+          args: { ToolName: 'external_team_status', Arguments: { teamId: 'team_abcd' } }
+        }
+      }
+    ]) {
+      assertAllow(payload);
+    }
+    assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).claims.length, claimsBeforeTeam);
 
     // 5. Claims consume cleanly via resolveVerifiedWakeOwner
     const consumed1 = resolveVerifiedWakeOwner({

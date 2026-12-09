@@ -1,0 +1,928 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  annotateTaskReadiness,
+  claimTeamTask,
+  completeTeamTask,
+  countUnreadMessages,
+  createTeam,
+  deleteTeam,
+  failTeamTask,
+  getTeam,
+  listTeams,
+  MAX_MESSAGE_BODY_CHARS,
+  MAX_MESSAGES_PER_MEMBER,
+  MAX_TEAM_MESSAGES,
+  MAX_TEAM_TASKS,
+  normalizeSafeMemberName,
+  normalizeSafeTaskId,
+  normalizeSafeTeamId,
+  readTeamInbox,
+  registerTeamMember,
+  sendTeamMessage,
+  summarizeTeam,
+  teamFilePath,
+  updateTeamMemberStatus,
+  waitForTeamUpdate
+} from '../lib/external-team.mjs';
+import { createExternalAgentService, getTeamToolDefinitions, getWorkspaceToolDefinitions } from '../lib/external-agent.mjs';
+
+function makeTempDir(prefix = 'agy-team-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  return { dir, clean: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function makeClock(start = 1_700_000_000_000) {
+  let value = start;
+  return {
+    now: () => { value += 10; return value; },
+    peek: () => value
+  };
+}
+
+function makeProviderStore() {
+  const provider = { id: 'prov_team', name: 'Team API', protocol: 'openai', baseUrl: 'https://api.example.invalid/v1', apiKey: 'sk-team', models: ['gpt-team'] };
+  return {
+    list: () => [provider],
+    get: id => (id === provider.id ? provider : null),
+    resolveModel: ref => {
+      const [id, model] = String(ref).split('::');
+      if (id !== provider.id) return { ok: false, code: 'provider-not-found', error: 'Not found' };
+      return { ok: true, provider: { id, name: provider.name, protocol: 'openai' }, protocol: 'openai', baseUrl: provider.baseUrl, apiKey: provider.apiKey, model };
+    },
+    resolveModelAsync: async ref => makeProviderStore().resolveModel(ref)
+  };
+}
+
+test('safe id normalization rejects path traversal and unsafe characters', () => {
+  assert.equal(normalizeSafeTeamId('team_abc-123'), 'team_abc-123');
+  assert.equal(normalizeSafeTeamId('  sp ace  '), '');
+  assert.equal(normalizeSafeTeamId('../escape'), '');
+  assert.equal(normalizeSafeTeamId('..'), '');
+  assert.equal(normalizeSafeTeamId('a/b'), '');
+  assert.equal(normalizeSafeTeamId('a\\b'), '');
+  assert.equal(normalizeSafeTeamId('.hidden'), '');
+  assert.equal(normalizeSafeTeamId('-leading'), '');
+  assert.equal(normalizeSafeTeamId('a'.repeat(65)), '');
+  assert.equal(normalizeSafeTeamId('a'.repeat(64)), 'a'.repeat(64));
+  assert.equal(normalizeSafeTeamId(42), '');
+  assert.equal(normalizeSafeTaskId('t1'), 't1');
+  assert.equal(normalizeSafeTaskId('../t1'), '');
+  assert.equal(normalizeSafeMemberName('alpha'), 'alpha');
+  assert.equal(normalizeSafeMemberName('alpha worker'), '');
+  assert.equal(normalizeSafeMemberName('C:\\Windows'), '');
+});
+
+test('DAG validation rejects duplicate ids, unknown dependencies, and cycles', () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+
+    const duplicate = createTeam({
+      dataDir,
+      title: 'Dup',
+      tasks: [{ id: 'a', title: 'A' }, { id: 'a', title: 'A again' }],
+      now: clock.now
+    });
+    assert.equal(duplicate.ok, false);
+    assert.equal(duplicate.code, 'duplicate-task-id');
+
+    const unknown = createTeam({
+      dataDir,
+      title: 'Unknown',
+      tasks: [{ id: 'a', title: 'A', blockedBy: ['ghost'] }],
+      now: clock.now
+    });
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.code, 'unknown-dependency');
+
+    const cyclic = createTeam({
+      dataDir,
+      title: 'Cycle',
+      tasks: [
+        { id: 'a', title: 'A', blockedBy: ['c'] },
+        { id: 'b', title: 'B', blockedBy: ['a'] },
+        { id: 'c', title: 'C', blockedBy: ['b'] }
+      ],
+      now: clock.now
+    });
+    assert.equal(cyclic.ok, false);
+    assert.equal(cyclic.code, 'cyclic-dependency');
+
+    const selfCycle = createTeam({
+      dataDir,
+      title: 'Self',
+      tasks: [{ id: 'a', title: 'A', blockedBy: ['a'] }],
+      now: clock.now
+    });
+    assert.equal(selfCycle.ok, false);
+    assert.equal(selfCycle.code, 'cyclic-dependency');
+
+    const tooMany = createTeam({
+      dataDir,
+      title: 'Huge',
+      tasks: Array.from({ length: MAX_TEAM_TASKS + 1 }, (_, i) => ({ id: `t${i}`, title: `T${i}` })),
+      now: clock.now
+    });
+    assert.equal(tooMany.ok, false);
+    assert.equal(tooMany.code, 'too-many-tasks');
+
+    const missingTitle = createTeam({ dataDir, title: '   ', tasks: [{ id: 'a', title: 'A' }], now: clock.now });
+    assert.equal(missingTitle.ok, false);
+    assert.equal(missingTitle.code, 'title-required');
+
+    const noTasks = createTeam({ dataDir, title: 'Empty', tasks: [], now: clock.now });
+    assert.equal(noTasks.ok, false);
+    assert.equal(noTasks.code, 'tasks-required');
+
+    // Nothing was written for any rejected team.
+    assert.deepEqual(listTeams({ dataDir }).teams, []);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('team records persist with the exact UI contract shape and compact summaries', () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    const created = createTeam({
+      dataDir,
+      teamId: 'team_shape1',
+      title: '  Shape team  ',
+      goal: 'Ship the feature',
+      conversationId: 'conv-shape',
+      cwd: '/workspace/app',
+      tasks: [
+        { id: 't1', title: 'First', description: 'Do the first thing', writeScopes: ['lib/a.mjs', 'lib/a.mjs'] },
+        { id: 't2', title: 'Second', blockedBy: ['t1'], assignedTo: 'beta' }
+      ],
+      limits: { maxMessagesPerMember: 5, maxMessageChars: 120 },
+      now: clock.now
+    });
+    assert.equal(created.ok, true, created.error);
+    assert.equal(created.teamId, 'team_shape1');
+    assert.equal(created.team.title, 'Shape team');
+    assert.equal(created.team.version, 1);
+    assert.equal(created.team.status, 'active');
+    assert.deepEqual(created.team.limits, { maxMessagesPerMember: 5, maxMessageChars: 120 });
+    assert.equal(created.team.nextMessageSeq, 1);
+
+    const task = created.team.tasks[0];
+    assert.deepEqual(Object.keys(task).sort(), [
+      'assignedTo', 'blockedBy', 'completedAt', 'createdAt', 'description', 'error', 'id',
+      'owner', 'ownerSessionId', 'resultSummary', 'startedAt', 'status', 'title', 'updatedAt',
+      'version', 'writeScopes'
+    ]);
+    assert.equal(task.status, 'pending');
+    assert.equal(task.owner, null);
+    assert.equal(task.ownerSessionId, null);
+    assert.equal(task.version, 0);
+    assert.equal(task.startedAt, null);
+    assert.equal(task.completedAt, null);
+    assert.deepEqual(task.writeScopes, ['lib/a.mjs']);
+
+    // Stored JSON keeps the same wire shape (pretty:false single line).
+    const raw = readFileSync(teamFilePath(dataDir, 'team_shape1'), 'utf8');
+    assert.equal(raw.includes('\n'), true);
+    assert.equal(raw.trim().split('\n').length, 1);
+    assert.equal(raw.includes('  '), false);
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.version, 1);
+    assert.equal(parsed.teamId, 'team_shape1');
+    assert.deepEqual(Object.keys(parsed).sort(), [
+      'conversationId', 'createdAt', 'cwd', 'goal', 'limits', 'members', 'messages',
+      'nextMessageSeq', 'status', 'tasks', 'teamId', 'title', 'updatedAt', 'version'
+    ]);
+
+    const annotated = annotateTaskReadiness(created.team.tasks);
+    assert.deepEqual(annotated.map(t => [t.id, t.ready, t.blockedByFailed]), [['t1', true, false], ['t2', false, false]]);
+
+    const summary = summarizeTeam(created.team);
+    assert.deepEqual(summary, {
+      totalTasks: 2,
+      pending: 2,
+      ready: 1,
+      blocked: 1,
+      inProgress: 0,
+      completed: 0,
+      failed: 0,
+      memberCount: 0,
+      runningMembers: 0,
+      messageCount: 0,
+      unreadCount: 0
+    });
+
+    // getTeam returns annotated tasks.
+    const fetched = getTeam({ dataDir, teamId: 'team_shape1' });
+    assert.equal(fetched.ok, true);
+    assert.equal(fetched.team.tasks[0].ready, true);
+    assert.equal(fetched.team.tasks[1].blockedByFailed, false);
+    assert.equal(getTeam({ dataDir, teamId: 'missing' }).code, 'team-not-found');
+    assert.equal(getTeam({ dataDir, teamId: '../escape' }).code, 'invalid-team-id');
+
+    // Duplicate creation is refused.
+    const dup = createTeam({ dataDir, teamId: 'team_shape1', title: 'Again', tasks: [{ id: 'a', title: 'A' }], now: clock.now });
+    assert.equal(dup.code, 'team-exists');
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('claimTeamTask is atomic CAS: unique winners, version conflicts, and writeScopes preservation', () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    const created = createTeam({
+      dataDir,
+      teamId: 'team_claim1',
+      title: 'Claims',
+      tasks: [
+        { id: 't1', title: 'A', writeScopes: ['lib/a.mjs'] },
+        { id: 't2', title: 'B', writeScopes: ['lib/b.mjs'] },
+        { id: 't3', title: 'C', blockedBy: ['t1'] }
+      ],
+      now: clock.now
+    });
+    assert.equal(created.ok, true, created.error);
+
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_claim1', memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't3', now: clock.now }).code, 'task-not-ready');
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_claim1', memberName: 'alpha', sessionId: 'ext_alpha', taskId: 'nope', now: clock.now }).code, 'task-not-found');
+    assert.equal(
+      claimTeamTask({ dataDir, teamId: 'team_claim1', memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1', expectedVersion: 7, now: clock.now }).code,
+      'version-conflict'
+    );
+
+    const first = claimTeamTask({ dataDir, teamId: 'team_claim1', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now });
+    assert.equal(first.ok, true, first.error);
+    assert.equal(first.task.id, 't1');
+    assert.equal(first.task.status, 'in_progress');
+    assert.equal(first.task.owner, 'alpha');
+    assert.equal(first.task.ownerSessionId, 'ext_alpha');
+    assert.equal(first.task.version, 1);
+    assert.deepEqual(first.task.writeScopes, ['lib/a.mjs']);
+
+    // A second claimer can never take the same task.
+    const stolen = claimTeamTask({ dataDir, teamId: 'team_claim1', memberName: 'beta', sessionId: 'ext_beta', taskId: 't1', now: clock.now });
+    assert.equal(stolen.ok, false);
+    assert.equal(stolen.code, 'task-already-claimed');
+
+    const second = claimTeamTask({ dataDir, teamId: 'team_claim1', memberName: 'beta', sessionId: 'ext_beta', now: clock.now });
+    assert.equal(second.ok, true, second.error);
+    assert.equal(second.task.id, 't2');
+    assert.deepEqual(second.task.writeScopes, ['lib/b.mjs']);
+
+    const exhausted = claimTeamTask({ dataDir, teamId: 'team_claim1', memberName: 'gamma', sessionId: 'ext_gamma', now: clock.now });
+    assert.equal(exhausted.ok, false);
+    assert.equal(exhausted.code, 'no-ready-tasks');
+
+    // Concurrent claims of one explicit task produce exactly one winner.
+    const raceTeam = createTeam({
+      dataDir,
+      teamId: 'team_race1',
+      title: 'Race',
+      tasks: [{ id: 'only', title: 'Only' }],
+      now: clock.now
+    });
+    assert.equal(raceTeam.ok, true, raceTeam.error);
+    const racers = ['r1', 'r2', 'r3', 'r4'].map(name => claimTeamTask({
+      dataDir, teamId: 'team_race1', memberName: name, sessionId: `ext_${name}`, taskId: 'only', now: clock.now
+    }));
+    assert.equal(racers.filter(result => result.ok).length, 1);
+    assert.equal(racers.filter(result => result.code === 'task-already-claimed').length, 3);
+    assert.equal(getTeam({ dataDir, teamId: 'team_race1' }).team.tasks[0].ownerSessionId.startsWith('ext_r'), true);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('completed tasks unlock blockedBy dependents and drive team status to completed', () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    const created = createTeam({
+      dataDir,
+      teamId: 'team_unlock',
+      title: 'Chain',
+      tasks: [
+        { id: 't1', title: 'One' },
+        { id: 't2', title: 'Two', blockedBy: ['t1'], assignedTo: 'beta' },
+        { id: 't3', title: 'Three', blockedBy: ['t2'] }
+      ],
+      now: clock.now
+    });
+    assert.equal(created.ok, true, created.error);
+
+    assert.equal(completeTeamTask({ dataDir, teamId: 'team_unlock', taskId: 't1', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now }).code, 'task-not-owned');
+    assert.equal(completeTeamTask({ dataDir, teamId: 'team_unlock', taskId: 'ghost', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now }).code, 'task-not-found');
+
+    const claimed = claimTeamTask({ dataDir, teamId: 'team_unlock', memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1', now: clock.now });
+    assert.equal(claimed.ok, true, claimed.error);
+
+    const done = completeTeamTask({
+      dataDir,
+      teamId: 'team_unlock',
+      taskId: 't1',
+      memberName: 'alpha',
+      sessionId: 'ext_alpha',
+      resultSummary: 'Edited lib/a.mjs and ran node --test (pass)',
+      now: clock.now
+    });
+    assert.equal(done.ok, true, done.error);
+    assert.equal(done.task.status, 'completed');
+    assert.equal(done.task.resultSummary, 'Edited lib/a.mjs and ran node --test (pass)');
+    assert.deepEqual(done.unlockedTaskIds, ['t2']);
+    assert.equal(done.teamStatus, 'active');
+    assert.deepEqual(done.summary, {
+      totalTasks: 3,
+      pending: 2,
+      ready: 1,
+      blocked: 1,
+      inProgress: 0,
+      completed: 1,
+      failed: 0,
+      memberCount: 1,
+      runningMembers: 1,
+      messageCount: 0,
+      unreadCount: 0
+    });
+
+    // Repeating the completion is idempotent.
+    const repeat = completeTeamTask({ dataDir, teamId: 'team_unlock', taskId: 't1', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now });
+    assert.equal(repeat.ok, true);
+    assert.equal(repeat.alreadyCompleted, true);
+    assert.deepEqual(repeat.unlockedTaskIds, []);
+
+    // Owner mismatch by session also rejects.
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_unlock', memberName: 'beta', sessionId: 'ext_beta', taskId: 't2', now: clock.now }).ok, true);
+    assert.equal(
+      completeTeamTask({ dataDir, teamId: 'team_unlock', taskId: 't2', memberName: 'gamma', sessionId: 'ext_gamma', now: clock.now }).code,
+      'task-not-owned'
+    );
+
+    assert.equal(completeTeamTask({ dataDir, teamId: 'team_unlock', taskId: 't2', memberName: 'beta', sessionId: 'ext_beta', now: clock.now }).unlockedTaskIds.join(','), 't3');
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_unlock', memberName: 'gamma', sessionId: 'ext_gamma', now: clock.now }).task.id, 't3');
+    const final = completeTeamTask({ dataDir, teamId: 'team_unlock', taskId: 't3', memberName: 'gamma', sessionId: 'ext_gamma', now: clock.now });
+    assert.equal(final.teamStatus, 'completed');
+    assert.equal(getTeam({ dataDir, teamId: 'team_unlock' }).team.status, 'completed');
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('failTeamTask marks dependents blockedByFailed and stops the team from waiting', async () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    createTeam({
+      dataDir,
+      teamId: 'team_fail',
+      title: 'Failure',
+      tasks: [
+        { id: 't1', title: 'One' },
+        { id: 't2', title: 'Two', blockedBy: ['t1'] }
+      ],
+      now: clock.now
+    });
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_fail', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now }).ok, true);
+    const failed = failTeamTask({
+      dataDir,
+      teamId: 'team_fail',
+      taskId: 't1',
+      memberName: 'alpha',
+      sessionId: 'ext_alpha',
+      error: 'Compile error in lib/a.mjs',
+      now: clock.now
+    });
+    assert.equal(failed.ok, true, failed.error);
+    assert.equal(failed.task.status, 'failed');
+    assert.equal(failed.task.error, 'Compile error in lib/a.mjs');
+    assert.deepEqual(failed.deadlockedTaskIds, ['t2']);
+    assert.equal(failed.teamStatus, 'failed');
+
+    const team = getTeam({ dataDir, teamId: 'team_fail' }).team;
+    assert.equal(team.tasks[1].blockedByFailed, true);
+    assert.equal(team.tasks[1].ready, false);
+    assert.equal(team.status, 'failed');
+
+    const waiter = await waitForTeamUpdate({
+      dataDir, teamId: 'team_fail', memberName: 'beta', waitMs: 5_000, pollMs: 40, now: clock.now
+    });
+    assert.equal(waiter.ok, true);
+    assert.equal(waiter.reason, 'terminal');
+    assert.deepEqual(waiter.readyTaskIds, []);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('point-to-point mailbox delivers, marks unread, and rejects broadcast, self-send, and limits', () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    createTeam({
+      dataDir,
+      teamId: 'team_mail',
+      title: 'Mail',
+      tasks: [{ id: 't1', title: 'One' }, { id: 't2', title: 'Two' }],
+      limits: { maxMessagesPerMember: 2, maxMessageChars: 60 },
+      now: clock.now
+    });
+
+    for (const target of ['*', 'all', 'everyone', 'broadcast', 'team', 'ALL']) {
+      const rejected = sendTeamMessage({
+        dataDir, teamId: 'team_mail', from: 'alpha', to: target, body: 'hello', now: clock.now
+      });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.code, 'broadcast-not-allowed', `broadcast target ${target} must be rejected`);
+    }
+
+    const self = sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'alpha', body: 'hi', now: clock.now });
+    assert.equal(self.code, 'self-send-not-allowed');
+    assert.equal(sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'beta', body: '   ', now: clock.now }).code, 'message-body-required');
+    assert.equal(sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'bad name', to: 'beta', body: 'x', now: clock.now }).code, 'invalid-member-name');
+    assert.equal(
+      sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'beta', body: 'x'.repeat(61), now: clock.now }).code,
+      'message-too-long'
+    );
+
+    const delivered = sendTeamMessage({
+      dataDir, teamId: 'team_mail', from: 'alpha', to: 'beta', taskId: 't1', body: 't1 interface ready in lib/a.mjs', now: clock.now
+    });
+    assert.equal(delivered.ok, true, delivered.error);
+    assert.equal(delivered.message.from, 'alpha');
+    assert.equal(delivered.message.to, 'beta');
+    assert.equal(delivered.message.taskId, 't1');
+    assert.equal(delivered.message.readAt, null);
+    assert.match(delivered.message.id, /^msg_\d+$/);
+    assert.equal(delivered.unreadCount, 1);
+
+    // The recipient sees it exactly once when unreadOnly markRead is used.
+    const firstRead = readTeamInbox({ dataDir, teamId: 'team_mail', memberName: 'beta', now: clock.now });
+    assert.equal(firstRead.ok, true);
+    assert.equal(firstRead.messages.length, 1);
+    assert.equal(firstRead.messages[0].body, 't1 interface ready in lib/a.mjs');
+    assert.equal(typeof firstRead.messages[0].readAt, 'number');
+    assert.equal(firstRead.unreadCount, 0);
+
+    const secondRead = readTeamInbox({ dataDir, teamId: 'team_mail', memberName: 'beta', now: clock.now });
+    assert.equal(secondRead.messages.length, 0);
+    assert.equal(secondRead.unreadCount, 0);
+
+    // markRead: false peeks without consuming.
+    sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'beta', body: 'second note', now: clock.now });
+    const peek = readTeamInbox({ dataDir, teamId: 'team_mail', memberName: 'beta', markRead: false, now: clock.now });
+    assert.equal(peek.messages.length, 1);
+    assert.equal(peek.unreadCount, 1);
+
+    // Messages for someone else never leak into another member's inbox.
+    const gammaInbox = readTeamInbox({ dataDir, teamId: 'team_mail', memberName: 'gamma', now: clock.now });
+    assert.deepEqual(gammaInbox.messages, []);
+
+    // alpha already sent two messages (limit 2), so the third is refused.
+    const limited = sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'gamma', body: 'third', now: clock.now });
+    assert.equal(limited.ok, false);
+    assert.equal(limited.code, 'member-message-limit');
+
+    // A different sender still has its own budget.
+    const fresh = sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'beta', to: 'alpha', body: 'ack', now: clock.now });
+    assert.equal(fresh.ok, true, fresh.error);
+
+    const team = getTeam({ dataDir, teamId: 'team_mail' }).team;
+    assert.equal(countUnreadMessages(team, 'beta'), 1);
+    assert.equal(team.members.find(m => m.name === 'alpha').sentCount, 2);
+    assert.equal(team.messages.length, 3);
+    assert.ok(team.messages.length <= MAX_TEAM_MESSAGES);
+    assert.ok(MAX_MESSAGE_BODY_CHARS >= team.limits.maxMessageChars);
+    assert.ok(MAX_MESSAGES_PER_MEMBER >= team.limits.maxMessagesPerMember);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('waitForTeamUpdate wakes on inbox, on task-ready, on terminal, and aborts cleanly', async () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    // t1 is reserved for alpha, so beta sees no ready task until the handoff.
+    createTeam({
+      dataDir,
+      teamId: 'team_wait',
+      title: 'Waiters',
+      tasks: [
+        { id: 't1', title: 'One', assignedTo: 'alpha' },
+        { id: 't2', title: 'Two', blockedBy: ['t1'], assignedTo: 'beta' }
+      ],
+      now: clock.now
+    });
+
+    // Wakes immediately when a peer sends a message while we wait.
+    const inboxWait = waitForTeamUpdate({ dataDir, teamId: 'team_wait', memberName: 'beta', waitMs: 5_000, pollMs: 40, now: clock.now });
+    setTimeout(() => {
+      sendTeamMessage({ dataDir, teamId: 'team_wait', from: 'alpha', to: 'beta', body: 'handoff ready', now: clock.now });
+    }, 60);
+    const inboxResult = await inboxWait;
+    assert.equal(inboxResult.ok, true);
+    assert.equal(inboxResult.reason, 'inbox');
+    assert.equal(inboxResult.unreadCount, 1);
+    assert.equal(readTeamInbox({ dataDir, teamId: 'team_wait', memberName: 'beta', now: clock.now }).messages.length, 1);
+
+    // Wakes when a blocked dependant becomes ready.
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_wait', memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1', now: clock.now }).ok, true);
+    const readyWait = waitForTeamUpdate({ dataDir, teamId: 'team_wait', memberName: 'beta', waitMs: 5_000, pollMs: 40, now: clock.now });
+    setTimeout(() => {
+      completeTeamTask({ dataDir, teamId: 'team_wait', taskId: 't1', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now });
+    }, 60);
+    const readyResult = await readyWait;
+    assert.equal(readyResult.reason, 'task-ready');
+    assert.deepEqual(readyResult.readyTaskIds, ['t2']);
+
+    // Times out when no state is actionable for this member.
+    const timedOut = await waitForTeamUpdate({ dataDir, teamId: 'team_wait', memberName: 'beta', waitMs: 600, pollMs: 40, now: clock.now });
+    assert.equal(timedOut.ok, true);
+    // t2 is already claimed-ready for beta, so the wait reports it immediately.
+    assert.ok(['task-ready', 'timeout'].includes(timedOut.reason), timedOut.reason);
+    assert.deepEqual(timedOut.readyTaskIds, ['t2']);
+
+    // AbortSignal exits promptly without throwing.
+    const controller = new AbortController();
+    createTeam({
+      dataDir,
+      teamId: 'team_abort',
+      title: 'Abort',
+      tasks: [{ id: 't1', title: 'One' }, { id: 't2', title: 'Blocked', blockedBy: ['t1'] }],
+      now: clock.now
+    });
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_abort', memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1', now: clock.now }).ok, true);
+    const startedAt = Date.now();
+    setTimeout(() => controller.abort(), 80);
+    const aborted = await waitForTeamUpdate({
+      dataDir, teamId: 'team_abort', memberName: 'beta', waitMs: 30_000, pollMs: 50, signal: controller.signal, now: clock.now
+    });
+    assert.equal(aborted.ok, true);
+    assert.equal(aborted.reason, 'aborted');
+    assert.ok(Date.now() - startedAt < 5_000, 'abort must not wait for the full budget');
+
+    // waitMs is clamped into the documented 500..120000 range.
+    assert.equal(
+      (await waitForTeamUpdate({ dataDir, teamId: 'team_wait', memberName: 'beta', waitMs: 1, pollMs: 40, now: clock.now })).ok,
+      true
+    );
+
+    // Missing team surfaces the not-found code.
+    assert.equal((await waitForTeamUpdate({ dataDir, teamId: 'team_ghost', memberName: 'beta', waitMs: 500, pollMs: 40, now: clock.now })).code, 'team-not-found');
+    assert.equal((await waitForTeamUpdate({ dataDir, teamId: 'team_wait', memberName: '../x', waitMs: 500, pollMs: 40, now: clock.now })).code, 'invalid-member-name');
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('member registration, team listing, and deletion behave like the UI expects', () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    createTeam({
+      dataDir, teamId: 'team_one', title: 'One', conversationId: 'conv-a', cwd: '/ws', tasks: [{ id: 't1', title: 'A' }], now: clock.now
+    });
+    createTeam({
+      dataDir, teamId: 'team_two', title: 'Two', conversationId: 'conv-b', cwd: '/ws', tasks: [{ id: 't1', title: 'A' }], now: clock.now
+    });
+    createTeam({
+      dataDir, teamId: 'team_three', title: 'Three', tasks: [{ id: 't1', title: 'A' }], now: clock.now
+    });
+
+    const registered = registerTeamMember({
+      dataDir, teamId: 'team_one', memberName: 'alpha', sessionId: 'ext_alpha', role: 'Alpha Worker', status: 'running', now: clock.now
+    });
+    assert.equal(registered.ok, true, registered.error);
+    assert.deepEqual(registered.member, {
+      name: 'alpha',
+      sessionId: 'ext_alpha',
+      role: 'Alpha Worker',
+      status: 'running',
+      sentCount: 0,
+      joinedAt: registered.member.joinedAt,
+      updatedAt: registered.member.updatedAt
+    });
+    assert.equal(registered.summary.memberCount, 1);
+    assert.equal(registered.summary.runningMembers, 1);
+
+    const idle = registerTeamMember({ dataDir, teamId: 'team_one', memberName: 'alpha', status: 'idle', now: clock.now });
+    assert.equal(idle.member.status, 'idle');
+    assert.equal(idle.summary.runningMembers, 0);
+
+    // updateTeamMemberStatus can fail the tasks the crashed worker still owns.
+    assert.equal(claimTeamTask({ dataDir, teamId: 'team_one', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now }).ok, true);
+    const updated = updateTeamMemberStatus({
+      dataDir,
+      teamId: 'team_one',
+      memberName: 'alpha',
+      sessionId: 'ext_alpha',
+      status: 'failed',
+      failOwnedInProgressTasks: true,
+      errorMessage: 'worker crashed',
+      now: clock.now
+    });
+    assert.equal(updated.ok, true, updated.error);
+    assert.deepEqual(updated.failedTaskIds, ['t1']);
+    assert.equal(updated.member.status, 'failed');
+    const afterCrash = getTeam({ dataDir, teamId: 'team_one' }).team.tasks[0];
+    assert.equal(afterCrash.status, 'failed');
+    assert.equal(afterCrash.error, 'worker crashed');
+
+    // Listing is scoped by conversation and sorted by updatedAt desc.
+    const all = listTeams({ dataDir });
+    assert.equal(all.teams.length, 3);
+    for (let i = 1; i < all.teams.length; i++) {
+      assert.ok(all.teams[i - 1].updatedAt >= all.teams[i].updatedAt);
+    }
+    const entry = all.teams[0];
+    for (const key of ['teamId', 'title', 'goal', 'conversationId', 'cwd', 'status', 'createdAt', 'updatedAt', 'limits', 'summary', 'members', 'tasks', 'recentMessages']) {
+      assert.ok(Object.hasOwn(entry, key), `list entry must expose ${key}`);
+    }
+    assert.deepEqual(listTeams({ dataDir, conversationId: 'conv-a' }).teams.map(t => t.teamId), ['team_one']);
+    assert.deepEqual(listTeams({ dataDir, conversationId: 'conv-a', includeUnscoped: true }).teams.length, 2);
+    assert.deepEqual(listTeams({ dataDir, conversationId: 'conv-zzz' }).teams, []);
+    assert.equal(listTeams({ dataDir, limit: 1 }).teams.length, 1);
+
+    // Per-member message budget caps the mailbox (default 12 per member).
+    for (let i = 0; i < 25; i++) {
+      sendTeamMessage({
+        dataDir, teamId: 'team_two', from: 'alpha', to: 'beta', body: `note ${i}`, now: clock.now
+      });
+    }
+    // A different sender still has its own budget, so recentMessages stays bounded.
+    for (let i = 0; i < 25; i++) {
+      sendTeamMessage({
+        dataDir, teamId: 'team_two', from: 'gamma', to: 'beta', body: `more ${i}`, now: clock.now
+      });
+    }
+    const scoped = listTeams({ dataDir, conversationId: 'conv-b' }).teams[0];
+    assert.equal(scoped.summary.messageCount, MAX_MESSAGES_PER_MEMBER * 2);
+    assert.equal(scoped.recentMessages.length, 20);
+    assert.equal(scoped.recentMessages.at(-1).body, `more ${MAX_MESSAGES_PER_MEMBER - 1}`);
+
+    const removed = deleteTeam({ dataDir, teamId: 'team_three' });
+    assert.equal(removed.ok, true);
+    assert.equal(removed.deleted, true);
+    assert.equal(getTeam({ dataDir, teamId: 'team_three' }).code, 'team-not-found');
+    assert.equal(deleteTeam({ dataDir, teamId: 'team_three' }).deleted, false);
+    assert.equal(deleteTeam({ dataDir, teamId: '../bad' }).code, 'invalid-team-id');
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('two Direct-API workers collaborate end to end through the board and mailbox', { timeout: 120_000 }, async t => {
+  const tmp = makeTempDir('agy-team-e2e-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const ws = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, 'a.mjs'), 'export const a = 1;\n', 'utf8');
+  writeFileSync(join(ws, 'b.mjs'), 'export const b = 1;\n', 'utf8');
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  const providerStore = makeProviderStore();
+  const created = createTeam({
+    dataDir,
+    teamId: 'team_e2e',
+    title: 'Two worker collaboration',
+    goal: 'Worker A finishes t1, then worker B finishes t2',
+    conversationId: 'conv-e2e',
+    cwd: ws,
+    tasks: [
+      // Explicit assignments keep beta from ever seeing t1 as its own ready task,
+      // so the only thing that can wake beta is the point-to-point handoff.
+      { id: 't1', title: 'Write module A', writeScopes: ['a.mjs'], assignedTo: 'alpha' },
+      { id: 't2', title: 'Write module B', blockedBy: ['t1'], writeScopes: ['b.mjs'], assignedTo: 'beta' }
+    ]
+  });
+  assert.equal(created.ok, true, created.error);
+
+  const turnLog = [];
+  const betaInboxTurns = [];
+  let betaWaitReason = '';
+
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore,
+    completeAgentTurnFn: async callOpts => {
+      const system = String(callOpts.system || '');
+      const isAlpha = system.includes('as member alpha');
+      const isBeta = system.includes('as member beta');
+      assert.equal(isAlpha || isBeta, true, 'every worker must receive the team protocol system prompt');
+      const toolNames = callOpts.tools.map(tool => tool.name);
+      assert.ok(toolNames.includes('team_claim_task'), 'team tools must be appended when teamId is set');
+      assert.ok(toolNames.includes('team_wait_for_update'));
+      assert.ok(toolNames.includes('list_dir'));
+
+      const turn = callOpts.messages.filter(message => message.role === 'assistant').length;
+      turnLog.push({ member: isAlpha ? 'alpha' : 'beta', turn });
+
+      if (isAlpha) {
+        if (turn === 0) {
+          return { ok: true, text: 'Claiming t1.', toolCalls: [{ id: 'a1', name: 'team_claim_task', arguments: {} }] };
+        }
+        if (turn === 1) {
+          const claim = callOpts.messages.filter(message => message.role === 'tool').at(-1);
+          assert.equal(JSON.parse(claim.content).task.id, 't1', 'alpha must claim its assigned task');
+          return {
+            ok: true,
+            text: 'Finishing t1 and handing off.',
+            toolCalls: [
+              { id: 'a2', name: 'team_complete_task', arguments: { taskId: 't1', resultSummary: 'Wrote a.mjs; node --test a (pass)' } },
+              { id: 'a3', name: 'team_send_message', arguments: { to: 'beta', taskId: 't1', body: 'a.mjs exports name; you own b.mjs now' } }
+            ]
+          };
+        }
+        return { ok: true, text: 'Alpha finished its task.', toolCalls: [] };
+      }
+
+      if (turn === 0) {
+        return { ok: true, text: 'Waiting for a handoff.', toolCalls: [{ id: 'b1', name: 'team_wait_for_update', arguments: { waitMs: 60_000 } }] };
+      }
+      if (turn === 1) {
+        const inboxTurn = callOpts.messages.find(message => message.role === 'user' && String(message.content).startsWith('[Team Inbox for beta]'));
+        betaInboxTurns.push(inboxTurn ? String(inboxTurn.content) : '');
+        const waitResult = callOpts.messages.filter(message => message.role === 'tool').at(-1);
+        if (waitResult) betaWaitReason = JSON.parse(waitResult.content).reason;
+        return { ok: true, text: 'Inbox received, claiming t2.', toolCalls: [{ id: 'b2', name: 'team_claim_task', arguments: { taskId: 't2' } }] };
+      }
+      if (turn === 2) {
+        return { ok: true, text: 'Finishing t2.', toolCalls: [{ id: 'b3', name: 'team_complete_task', arguments: { taskId: 't2', resultSummary: 'Wrote b.mjs; node --test b (pass)' } }] };
+      }
+      return { ok: true, text: 'Beta finished its task.', toolCalls: [] };
+    }
+  });
+
+  const [alpha, beta] = await Promise.all([
+    service.runWorker({
+      prompt: 'Own the first task.',
+      role: 'Alpha Worker',
+      cwd: ws,
+      permission: 'workspace-write',
+      teamId: 'team_e2e',
+      memberName: 'alpha'
+    }),
+    service.runWorker({
+      prompt: 'Own the second task after the handoff.',
+      role: 'Beta Worker',
+      cwd: ws,
+      permission: 'workspace-write',
+      teamId: 'team_e2e',
+      memberName: 'beta'
+    })
+  ]);
+
+  assert.equal(alpha.ok, true, alpha.error);
+  assert.equal(beta.ok, true, beta.error);
+  assert.equal(alpha.teamId, 'team_e2e');
+  assert.equal(alpha.memberName, 'alpha');
+  assert.equal(beta.memberName, 'beta');
+
+  // Worker session records and live-status records carry the team linkage.
+  const alphaDetail = service.getSessionDetail({ sessionId: alpha.sessionId });
+  assert.equal(alphaDetail.session.teamId, 'team_e2e');
+  assert.equal(alphaDetail.session.memberName, 'alpha');
+  const alphaLive = service.getWorkerStatus({ sessionId: alpha.sessionId });
+  assert.equal(alphaLive.worker.teamId, 'team_e2e');
+  assert.equal(alphaLive.worker.memberName, 'alpha');
+
+  assert.equal(betaWaitReason, 'inbox');
+  assert.equal(betaInboxTurns.length, 1);
+  assert.match(betaInboxTurns[0], /\[Team Inbox for beta\]/);
+  assert.match(betaInboxTurns[0], /from alpha \[t1\]: a\.mjs exports name/);
+
+  const team = getTeam({ dataDir, teamId: 'team_e2e' });
+  assert.equal(team.ok, true);
+  assert.equal(team.team.status, 'completed');
+  assert.deepEqual(team.team.tasks.map(task => [task.id, task.status, task.owner]), [
+    ['t1', 'completed', 'alpha'],
+    ['t2', 'completed', 'beta']
+  ]);
+  assert.equal(team.team.tasks[0].resultSummary, 'Wrote a.mjs; node --test a (pass)');
+  assert.equal(team.team.tasks[1].blockedBy[0], 't1');
+  assert.deepEqual(team.team.tasks.map(task => task.writeScopes), [['a.mjs'], ['b.mjs']]);
+  assert.equal(team.summary.completed, 2);
+  assert.equal(team.summary.messageCount, 1);
+  assert.equal(team.team.messages[0].from, 'alpha');
+  assert.equal(team.team.messages[0].to, 'beta');
+  assert.equal(typeof team.team.messages[0].readAt, 'number');
+
+  const members = team.team.members;
+  assert.deepEqual(members.map(member => [member.name, member.status]).sort(), [['alpha', 'completed'], ['beta', 'completed']]);
+  assert.equal(members.find(member => member.name === 'alpha').sentCount, 1);
+  assert.equal(members.find(member => member.name === 'alpha').sessionId, alpha.sessionId);
+
+  // No broadcasts and no chatter: exactly one point-to-point message exists.
+  assert.equal(team.team.messages.length, 1);
+});
+
+test('a crashing worker fails the task it held so teammates never wait forever', { timeout: 120_000 }, async t => {
+  const tmp = makeTempDir('agy-team-crash-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const ws = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, 'a.mjs'), 'export const a = 1;\n', 'utf8');
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  createTeam({
+    dataDir,
+    teamId: 'team_crash',
+    title: 'Crash safety',
+    tasks: [
+      { id: 't1', title: 'Owned by a crashing worker' },
+      { id: 't2', title: 'Downstream dependant', blockedBy: ['t1'] }
+    ]
+  });
+
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async callOpts => {
+      const turn = callOpts.messages.filter(message => message.role === 'assistant').length;
+      if (turn === 0) {
+        return { ok: true, text: 'Claiming t1.', toolCalls: [{ id: 'c1', name: 'team_claim_task', arguments: { taskId: 't1' } }] };
+      }
+      throw new Error('provider exploded');
+    }
+  });
+
+  const crashed = await service.runWorker({
+    prompt: 'Take t1 then explode',
+    role: 'Crashy Worker',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId: 'team_crash',
+    memberName: 'crashy'
+  });
+  assert.equal(crashed.ok, false);
+  assert.equal(crashed.status, 'failed');
+
+  const team = getTeam({ dataDir, teamId: 'team_crash' }).team;
+  const t1 = team.tasks.find(task => task.id === 't1');
+  const t2 = team.tasks.find(task => task.id === 't2');
+  assert.equal(t1.status, 'failed');
+  assert.match(t1.error, /crashy/i);
+  assert.equal(t2.blockedByFailed, true);
+  assert.equal(team.status, 'failed');
+  assert.equal(team.members.find(member => member.name === 'crashy').status, 'failed');
+
+  // A peer waiting on the board exits immediately instead of blocking forever.
+  const peerWait = await waitForTeamUpdate({ dataDir, teamId: 'team_crash', memberName: 'peer', waitMs: 30_000, pollMs: 40 });
+  assert.equal(peerWait.reason, 'terminal');
+  assert.deepEqual(peerWait.readyTaskIds, []);
+});
+
+test('getWorkspaceToolDefinitions stays byte-identical while team tools are additive', () => {
+  assert.deepEqual(getWorkspaceToolDefinitions('read-only').map(tool => tool.name), ['list_dir', 'glob_files', 'search_files', 'read_file']);
+  assert.deepEqual(
+    getWorkspaceToolDefinitions('workspace-write').map(tool => tool.name),
+    ['list_dir', 'glob_files', 'search_files', 'read_file', 'edit_file', 'write_file']
+  );
+  assert.deepEqual(
+    getWorkspaceToolDefinitions('workspace-exec').map(tool => tool.name),
+    ['list_dir', 'glob_files', 'search_files', 'read_file', 'edit_file', 'write_file', 'run_command']
+  );
+  const teamTools = getTeamToolDefinitions();
+  assert.deepEqual(teamTools.map(tool => tool.name), [
+    'team_list_tasks',
+    'team_claim_task',
+    'team_complete_task',
+    'team_fail_task',
+    'team_send_message',
+    'team_read_inbox',
+    'team_wait_for_update'
+  ]);
+  for (const tool of teamTools) {
+    assert.equal(tool.parameters.type, 'object');
+    assert.ok(tool.description.length > 0);
+  }
+  // A fresh array each call so callers can never mutate the shared list.
+  assert.notEqual(getTeamToolDefinitions(), teamTools);
+});

@@ -10107,6 +10107,342 @@ test('v2.18.0 native-ui env exposes External Subagents RPC & navigation helpers 
   p.context.__agyPowertools.dispose();
 });
 
+test('external.team.* Host RPCs and native-ui env bridge dispatch list/detail/delete with 10s timeouts', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { startNativeIntegration } = await import('../lib/native-host.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-team-rpc-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  writeFileSync(portFile, '19422\n/devtools/browser/team\n');
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes('/json/list')) {
+      return {
+        ok: true,
+        json: async () => [{
+          id: 'win-team',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'https://127.0.0.1:45223/c/conv-team',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:19422/devtools/page/win-team'
+        }]
+      };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  let onEventHandler = null;
+  const replies = new Map();
+  let seq = 1;
+  const teamCalls = [];
+  const teamFixture = {
+    version: 1,
+    teamId: 'team_alpha',
+    title: 'Release Train',
+    goal: 'Ship the shared board',
+    conversationId: 'conv-team',
+    cwd: '/repo',
+    status: 'active',
+    createdAt: 10,
+    updatedAt: 20,
+    limits: { maxMessagesPerMember: 12, maxMessageChars: 600 },
+    members: [{
+      name: 'planner',
+      sessionId: 'sub_planner',
+      role: 'Planner',
+      status: 'running',
+      sentCount: 1,
+      joinedAt: 11,
+      updatedAt: 12
+    }],
+    tasks: [
+      { id: 't1', title: 'Draft plan', description: '', status: 'completed', ready: false, blockedByFailed: false, blockedBy: [], writeScopes: ['docs/plan.md'], assignedTo: '', owner: 'planner', ownerSessionId: 'sub_planner', version: 1, resultSummary: 'Plan drafted', error: '', createdAt: 11, updatedAt: 12, startedAt: 11, completedAt: 12 },
+      { id: 't2', title: 'Write code', description: '', status: 'pending', ready: true, blockedByFailed: false, blockedBy: ['t1'], writeScopes: ['lib/host.mjs'], assignedTo: '', owner: null, ownerSessionId: null, version: 0, resultSummary: '', error: '', createdAt: 11, updatedAt: 12, startedAt: null, completedAt: null }
+    ],
+    messages: [{ id: 'msg_1', from: 'planner', to: 'builder', taskId: 't1', body: 'Plan is ready', createdAt: 13, readAt: null }]
+  };
+  const teamSummary = { totalTasks: 2, pending: 1, ready: 1, blocked: 0, inProgress: 0, completed: 1, failed: 0, memberCount: 1, runningMembers: 1, messageCount: 1, unreadCount: 1 };
+
+  const mockExternalAgent = {
+    async listWorkers() { return { ok: true, enabled: true, settings: {}, codex: { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] }, providers: [], activeWorkers: [], recentWorkers: [] }; },
+    getWorkerStatus() { return { ok: true, active: [], recent: [] }; },
+    listTeams({ conversationId, includeUnscoped, limit } = {}) {
+      teamCalls.push({ method: 'listTeams', conversationId, includeUnscoped, limit });
+      return { ok: true, teams: [{ ...teamFixture, summary: teamSummary, recentMessages: teamFixture.messages }] };
+    },
+    getTeamStatus({ teamId } = {}) {
+      teamCalls.push({ method: 'getTeamStatus', teamId });
+      if (teamId !== 'team_alpha') return { ok: false, code: 'team-not-found', error: `Team not found: ${teamId}` };
+      return { ok: true, teamId, team: teamFixture, summary: teamSummary };
+    },
+    deleteTeam({ teamId } = {}) {
+      teamCalls.push({ method: 'deleteTeam', teamId });
+      return { ok: true, teamId, deleted: true };
+    }
+  };
+
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      parseSessionData: () => ({ conversationId: 'conv-team', requests: [], turns: [], contextWindow: {}, telemetry: {} }),
+      portFile,
+      dataDir: dir,
+      wsl: false,
+      onStatus() {},
+      discover: async () => [],
+      externalAgent: mockExternalAgent,
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(fn) { onEventHandler = fn; },
+        async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f-team' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-team' };
+          if (method === 'Runtime.evaluate') {
+            const expression = String(params.expression || '');
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.40.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+            if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
+          }
+          return { result: { value: true } };
+        }
+      })
+    });
+
+    await stop.ready;
+    await onEventHandler({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: 88, origin: 'https://127.0.0.1:45223', auxData: { isDefault: true, frameId: 'f-team' } } }
+    });
+    const rpc = async (method, payload = {}) => {
+      const id = seq++;
+      await onEventHandler({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 88, payload: JSON.stringify({ id, method, ...payload }) }
+      });
+      return replies.get(id);
+    };
+
+    // external.team.list forwards conversationId/includeUnscoped/limit and returns team snapshots
+    const listed = await rpc('external.team.list', { conversationId: 'conv-team', includeUnscoped: true, limit: 5 });
+    assert.equal(listed.ok, true);
+    assert.equal(listed.teams.length, 1);
+    assert.equal(listed.teams[0].teamId, 'team_alpha');
+    assert.equal(listed.teams[0].summary.completed, 1);
+    assert.deepEqual(teamCalls[0], { method: 'listTeams', conversationId: 'conv-team', includeUnscoped: true, limit: 5 });
+
+    // Defaults are normalized: no conversationId, includeUnscoped false, no limit
+    const listedDefaults = await rpc('external.team.list');
+    assert.equal(listedDefaults.ok, true);
+    assert.deepEqual(teamCalls[1], { method: 'listTeams', conversationId: '', includeUnscoped: false, limit: undefined });
+
+    // external.team.detail forwards teamId and surfaces team-not-found verbatim
+    const detail = await rpc('external.team.detail', { teamId: 'team_alpha' });
+    assert.equal(detail.ok, true);
+    assert.equal(detail.team.teamId, 'team_alpha');
+    assert.equal(detail.team.tasks.length, 2);
+    assert.deepEqual(teamCalls[2], { method: 'getTeamStatus', teamId: 'team_alpha' });
+    const missing = await rpc('external.team.detail', { teamId: 'team_missing' });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, 'team-not-found');
+
+    // external.team.delete forwards teamId and reports deletion
+    const deleted = await rpc('external.team.delete', { teamId: 'team_alpha' });
+    assert.equal(deleted.ok, true);
+    assert.equal(deleted.deleted, true);
+    assert.deepEqual(teamCalls.at(-1), { method: 'deleteTeam', teamId: 'team_alpha' });
+    assert.doesNotMatch(JSON.stringify({ listed, detail, deleted }), /[\u00b7\u2022\u2027\u30fb]/u);
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('external.team.* RPCs degrade defensively when the team service is unavailable', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { startNativeIntegration } = await import('../lib/native-host.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-team-rpc-legacy-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  writeFileSync(portFile, '19522\n/devtools/browser/legacy\n');
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes('/json/list')) {
+      return {
+        ok: true,
+        json: async () => [{
+          id: 'win-legacy',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'https://127.0.0.1:45323/c/conv-legacy',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:19522/devtools/page/win-legacy'
+        }]
+      };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  let onEventHandler = null;
+  const replies = new Map();
+  let seq = 1;
+  // Older external agents expose worker RPCs only, so team RPCs must answer cleanly.
+  const legacyExternalAgent = {
+    async listWorkers() { return { ok: true, enabled: true, settings: {}, codex: { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] }, providers: [], activeWorkers: [], recentWorkers: [] }; },
+    getWorkerStatus() { return { ok: true, active: [], recent: [] }; }
+  };
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      parseSessionData: () => ({ conversationId: 'conv-legacy', requests: [], turns: [], contextWindow: {}, telemetry: {} }),
+      portFile,
+      dataDir: dir,
+      wsl: false,
+      onStatus() {},
+      discover: async () => [],
+      externalAgent: legacyExternalAgent,
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(fn) { onEventHandler = fn; },
+        async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f-legacy' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-legacy' };
+          if (method === 'Runtime.evaluate') {
+            const expression = String(params.expression || '');
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.40.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+            if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
+          }
+          return { result: { value: true } };
+        }
+      })
+    });
+    await stop.ready;
+    await onEventHandler({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: 89, origin: 'https://127.0.0.1:45323', auxData: { isDefault: true, frameId: 'f-legacy' } } }
+    });
+    const rpc = async (method, payload = {}) => {
+      const id = seq++;
+      await onEventHandler({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 89, payload: JSON.stringify({ id, method, ...payload }) }
+      });
+      return replies.get(id);
+    };
+
+    const listed = await rpc('external.team.list', { conversationId: 'conv-legacy' });
+    assert.deepEqual(listed, { ok: true, teams: [] });
+    const detail = await rpc('external.team.detail', { teamId: 'team_alpha' });
+    assert.equal(detail.ok, false);
+    assert.equal(detail.code, 'team-unavailable');
+    assert.equal(detail.error, 'Team service unavailable');
+    const removed = await rpc('external.team.delete', { teamId: 'team_alpha' });
+    assert.equal(removed.ok, false);
+    assert.equal(removed.code, 'team-unavailable');
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v2.41.0 native-ui env exposes Shared Task Team RPC helpers with 10s timeouts and full-screen team routing', async () => {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-team-env';
+  const hostCalls = [];
+  const timeouts = [];
+  const navigated = [];
+  let env = null;
+  p.context.setTimeout = (_fn, ms) => { timeouts.push(ms); return timeouts.length; };
+  p.context.clearTimeout = () => {};
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.router = () => ({ navigate: async arg => { navigated.push(arg); } });
+  let storedSettings = { enabled: true, language: 'zh-CN' };
+  p.context.__agyInitialSettings = { ...storedSettings };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    hostCalls.push(req);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, storedSettings);
+      else if (req.method === 'settings.set') {
+        storedSettings = { ...storedSettings, ...req.settings };
+        p.context.__agyPowertoolsReceive(req.id, storedSettings);
+      }
+      else if (req.method === 'external.team.list') p.context.__agyPowertoolsReceive(req.id, { ok: true, teams: [{ teamId: 'team_alpha', title: 'Release Train' }] });
+      else if (req.method === 'external.team.detail') p.context.__agyPowertoolsReceive(req.id, { ok: true, teamId: req.teamId, team: { teamId: req.teamId, title: 'Release Train', tasks: [], members: [], messages: [] } });
+      else if (req.method === 'external.team.delete') p.context.__agyPowertoolsReceive(req.id, { ok: true, teamId: req.teamId, deleted: true });
+      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
+  };
+  vm.runInContext(source, p.context);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(typeof env.listExternalTeams, 'function');
+  assert.equal(typeof env.getExternalTeamDetail, 'function');
+  assert.equal(typeof env.deleteExternalTeam, 'function');
+  assert.equal(typeof env.consumeRequestedExternalTeam, 'function');
+
+  const startIdx = hostCalls.length;
+  timeouts.length = 0;
+  const listedScoped = await env.listExternalTeams({ conversationId: 'conv-team-env', includeUnscoped: true, limit: 3 });
+  assert.equal(listedScoped.ok, true);
+  assert.equal(listedScoped.teams[0].teamId, 'team_alpha');
+  await env.listExternalTeams();
+  await env.listExternalTeams('conv-team-env');
+  const detail = await env.getExternalTeamDetail('team_alpha');
+  assert.equal(detail.ok, true);
+  assert.equal(detail.team.teamId, 'team_alpha');
+  await env.getExternalTeamDetail({ teamId: 'team_beta' });
+  const removed = await env.deleteExternalTeam('team_alpha');
+  assert.equal(removed.deleted, true);
+  await env.deleteExternalTeam({ teamId: 'team_gamma' });
+
+  const calls = hostCalls.slice(startIdx);
+  assert.deepEqual(calls.map(c => c.method), [
+    'external.team.list',
+    'external.team.list',
+    'external.team.list',
+    'external.team.detail',
+    'external.team.detail',
+    'external.team.delete',
+    'external.team.delete'
+  ]);
+  // Scoped payload keeps conversationId/includeUnscoped/limit; bare calls stay clean empty payloads.
+  assert.equal(calls[0].conversationId, 'conv-team-env');
+  assert.equal(calls[0].includeUnscoped, true);
+  assert.equal(calls[0].limit, 3);
+  assert.equal(calls[1].conversationId, undefined);
+  assert.equal(calls[1].includeUnscoped, undefined);
+  assert.equal(calls[2].conversationId, undefined, 'a non-object argument must not smuggle a conversationId');
+  assert.equal(calls[3].teamId, 'team_alpha');
+  assert.equal(calls[4].teamId, 'team_beta');
+  assert.equal(calls[5].teamId, 'team_alpha');
+  assert.equal(calls[6].teamId, 'team_gamma');
+  assert.deepEqual(timeouts.slice(0, 7), [10000, 10000, 10000, 10000, 10000, 10000, 10000]);
+
+  // A team target always routes to the full-screen workspace and remembers the return path.
+  await env.change({ externalSubagents: true });
+  const beforeTeam = navigated.length;
+  env.openExternalSubagent('', { teamId: 'team_alpha' });
+  assert.equal(navigated.length, beforeTeam + 1);
+  assert.equal(navigated.at(-1)?.to, '/powertools');
+  assert.equal(env.externalReturnPath(), '/c/conv-team-env');
+  assert.equal(env.consumeRequestedExternalTeam(), 'team_alpha');
+  assert.equal(env.consumeRequestedExternalTeam(), '');
+  assert.equal(env.consumeRequestedExternalSubagent(), '');
+
+  // Expanding a docked worker must not leave a stale team target behind.
+  env.openExternalSubagent('', { teamId: 'team_beta' });
+  env.expandExternalSubagentFullscreen('sub_dock');
+  assert.equal(env.consumeRequestedExternalTeam(), '');
+  assert.equal(env.consumeRequestedExternalSubagent(), 'sub_dock');
+  p.context.__agyPowertools.dispose();
+});
+
 test('overview mounts OverviewExternalWorkers between progress and overviewQuota only when externalSubagents is enabled', async () => {
   const p = page(true);
   p.context.location.pathname = '/c/conv-ov-ext';

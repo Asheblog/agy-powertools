@@ -266,6 +266,14 @@ export const TOOLS = [
         parentConversationId: {
           type: 'string',
           description: 'ID of the owning Antigravity conversation. Pass it when known, especially for parallel dispatch. Without a unique owner, the session appears under Unattributed.'
+        },
+        teamId: {
+          type: 'string',
+          description: 'Optional Shared Task Team id from external_team_create. When set, this worker receives the team tools, claims tasks from the shared board, and reads a point-to-point mailbox. Direct-API targets only.'
+        },
+        memberName: {
+          type: 'string',
+          description: 'Optional unique team member name (letters, digits, dash, underscore, max 64). Defaults to a sanitized slug of the role or session id when teamId is set.'
         }
       },
       additionalProperties: false
@@ -367,6 +375,109 @@ export const TOOLS = [
         }
       },
       required: ['sessionId', 'action'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'external_team_create',
+    description: 'Create a Shared Task Team: a DAG task board plus a strict point-to-point mailbox shared by several Direct-API workers. Every task lists blockedBy dependencies (unknown ids and cycles are rejected) and optional writeScopes so parallel writers never touch the same files. Then launch each worker with external_worker_run({ teamId, memberName, prompt, cwd }). Workers claim tasks atomically, report concrete evidence on completion, hand off interfaces with team_send_message (no broadcast and no chatter), and block on team_wait_for_update instead of polling.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Short human readable team title (required, max 160 characters).'
+        },
+        goal: {
+          type: 'string',
+          description: 'Optional team goal shared with every member (max 2000 characters).'
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional absolute workspace directory this team works inside.'
+        },
+        parentConversationId: {
+          type: 'string',
+          description: 'Optional owning Antigravity conversation ID so the Powertools UI can attribute the team.'
+        },
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 64,
+          items: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: 'Stable task id (letters, digits, dash, underscore, max 64).'
+              },
+              title: {
+                type: 'string',
+                description: 'Short task title (required, max 160 characters).'
+              },
+              description: {
+                type: 'string',
+                description: 'Optional task detail (max 4000 characters).'
+              },
+              blockedBy: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Task ids that must be completed before this task becomes ready.'
+              },
+              writeScopes: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Workspace paths this task may edit. Members must not write outside them.'
+              },
+              assignedTo: {
+                type: 'string',
+                description: 'Optional preferred member name for this task.'
+              }
+            },
+            required: ['id', 'title'],
+            additionalProperties: false
+          },
+          description: 'One to 64 task definitions forming a validated DAG.'
+        },
+        maxMessagesPerMember: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional anti-chatter cap on messages each member may send (default 12, max 12).'
+        },
+        maxMessageChars: {
+          type: 'integer',
+          minimum: 40,
+          description: 'Optional mailbox message length cap (default 600, max 600).'
+        }
+      },
+      required: ['title', 'tasks'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'external_team_status',
+    description: 'Inspect or delete a Shared Task Team. With no arguments it lists recent teams with compact UI ready summaries. Pass teamId for a single team (annotated ready and blockedByFailed flags, members, mailbox), conversationId to filter by owning conversation, or action: "delete" with teamId to remove the team record.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        teamId: {
+          type: 'string',
+          description: 'Optional team id returned by external_team_create.'
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Optional Antigravity conversation ID to filter the team list.'
+        },
+        includeUnscoped: {
+          type: 'boolean',
+          description: 'When true with conversationId, also return teams that have no owning conversation.'
+        },
+        action: {
+          type: 'string',
+          enum: ['status', 'delete'],
+          description: '"status" (default) inspects a team or lists teams; "delete" removes the team record.'
+        }
+      },
       additionalProperties: false
     }
   }
@@ -1700,6 +1811,8 @@ export function createExternalAgentMcpServer({
       maxSteps: args.maxSteps,
       timeoutMs: workerTimeoutMs,
       ...(args.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: args.idleTimeoutMs }),
+      ...(typeof args.teamId === 'string' && args.teamId.trim() ? { teamId: args.teamId.trim() } : {}),
+      ...(typeof args.memberName === 'string' && args.memberName.trim() ? { memberName: args.memberName.trim() } : {}),
       onProgress: forwardProgress
     };
 
@@ -1753,6 +1866,71 @@ export function createExternalAgentMcpServer({
       waitOnly: false,
       notifyOnComplete,
       batchId: requestedBatchId
+    });
+  }
+
+  async function handleExternalTeamCreate(args) {
+    const settings = readExternalSubagentSettings(dataDir);
+    if (!settings.enabled || !settings.externalSubagents) {
+      return { ok: false, code: 'disabled', error: 'Powertools external subagents are disabled in Settings.' };
+    }
+    if (typeof service.createTeam !== 'function') {
+      return { ok: false, code: 'team-unavailable', error: 'Shared task teams are not available in this server build.' };
+    }
+    const owner = normalizeConversationId(args.parentConversationId || args.conversationId || '')
+      || resolveVerifiedWakeOwner({
+        dataDir,
+        toolName: 'external_team_create',
+        explicitId: args.parentConversationId || args.conversationId || '',
+        env,
+        now
+      }).conversationId;
+    const result = await service.createTeam({
+      title: args.title,
+      goal: args.goal,
+      cwd: args.cwd,
+      conversationId: owner,
+      tasks: args.tasks,
+      limits: {
+        ...(args.maxMessagesPerMember === undefined ? {} : { maxMessagesPerMember: args.maxMessagesPerMember }),
+        ...(args.maxMessageChars === undefined ? {} : { maxMessageChars: args.maxMessageChars })
+      }
+    });
+    if (result?.ok === false) return result;
+    return {
+      ...result,
+      message: `Team ${result.teamId} created with ${result.summary?.totalTasks ?? 0} tasks. Launch members with external_worker_run({ teamId: "${result.teamId}", memberName, prompt, cwd, async: true }).`
+    };
+  }
+
+  function handleExternalTeamStatus(args) {
+    const action = typeof args.action === 'string' ? args.action.trim() : 'status';
+    if (action !== 'status' && action !== 'delete') {
+      return { ok: false, code: 'invalid-action', error: 'action must be "status" or "delete"' };
+    }
+    if (action === 'delete') {
+      if (typeof service.deleteTeam !== 'function') {
+        return { ok: false, code: 'team-unavailable', error: 'Shared task teams are not available in this server build.' };
+      }
+      const teamId = typeof args.teamId === 'string' ? args.teamId.trim() : '';
+      if (!teamId) return { ok: false, code: 'team-id-required', error: 'teamId is required when action is "delete"' };
+      return service.deleteTeam({ teamId });
+    }
+
+    const teamId = typeof args.teamId === 'string' ? args.teamId.trim() : '';
+    if (teamId) {
+      if (typeof service.getTeamStatus !== 'function') {
+        return { ok: false, code: 'team-unavailable', error: 'Shared task teams are not available in this server build.' };
+      }
+      return service.getTeamStatus({ teamId });
+    }
+
+    if (typeof service.listTeams !== 'function') {
+      return { ok: true, teams: [] };
+    }
+    return service.listTeams({
+      conversationId: normalizeConversationId(args.conversationId || ''),
+      includeUnscoped: args.includeUnscoped === true
     });
   }
 
@@ -1849,6 +2027,10 @@ export function createExternalAgentMcpServer({
           && !normalizeOptionalCodexImages(args.images, { checkExists: false }).ok) {
         const imgCheck = normalizeOptionalCodexImages(args.images, { checkExists: false });
         payload = { ok: false, code: imgCheck.code || 'invalid-image', error: imgCheck.error || 'Invalid image path' };
+      } else if (name === 'external_team_create') {
+        payload = await handleExternalTeamCreate(args);
+      } else if (name === 'external_team_status') {
+        payload = handleExternalTeamStatus(args);
       } else if (name === 'external_list_workers') {
         payload = await handleExternalListWorkers(args);
       } else if (name === 'external_ask') {
