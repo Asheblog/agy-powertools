@@ -37,9 +37,9 @@ Call these 5 tools directly with `call_mcp_tool`:
 5. `external_stop_worker`
    - Aborts a running background worker programmatically instead of asking the user to press Stop in the Powertools UI.
    - Arguments: `sessionId` (required), plus optional `reason` (short, echoed back in the response).
-   - Signals the in-process abort controller **and** writes the cross-process abort marker, so it also stops workers owned by another MCP process or the sidecar, then briefly waits (bounded to ~2s) for the worker to transition to `aborted`.
+   - Requires external subagents to be enabled and the current conversation to be verified by the host environment or a pre-tool hook claim matching the host's tool call ID. It can stop a worker from that conversation across MCP processes or the sidecar. Workers without a verified conversation can be stopped in the Powertools UI.
    - Returns `{ ok: true, sessionId, aborted, status, reason?, stillRunning?, message }`.
-   - Idempotent and safe: stopping an already finished, already aborted, or unknown worker returns `{ ok: true, aborted: false, status: <current status or "not-running">, message }` instead of failing. An armed wakeup batch for the stopped worker is acknowledged so no spurious duplicate `<SYSTEM_MESSAGE>` is delivered; multi-worker batches stay armed for the remaining members.
+   - A repeated stop returns `aborted: false` and the current status. A session outside the calling conversation returns `not-running`. A successful stop acknowledges the targeted run in the calling conversation's wakeup batches. Batches with other pending members stay armed.
 
 ## 3. Target Formats and Exact Model Slugs
 
@@ -81,7 +81,7 @@ Antigravity enforces a hard 3-minute (`180s`) deadline per MCP tool call. Extern
   3. If `ready: false` and `wakeArmed: true`, **end your turn immediately**.
   4. When the `<SYSTEM_MESSAGE>` arrives, call `external_wait_workers({ batchId })` once to collect every worker's full output.
 - **Follow-up on a finished session**: call `external_worker_run({ sessionId, prompt, cwd })` with a new prompt and the absolute workspace path. Direct-API replays persisted messages. Native Codex runs `codex exec resume` on the stored thread ID. Native Claude Code runs `claude --resume` on the stored session ID.
-- **Stopping a running worker**: call `external_stop_worker({ sessionId, reason })` when the user asks to stop, cancel, or abort a running subagent (for example because the task became unnecessary or it is going the wrong way). Do not ask the user to click Stop in the UI, and never re-send a prompt to "replace" a worker — stop it first, then launch or resume with the corrected instructions.
+- **Stopping a running worker**. Call `external_stop_worker({ sessionId, reason })` when the user asks to cancel a worker. If the MCP caller cannot verify the conversation, use Stop in the Powertools UI. Wait for shutdown before resuming the worker with new instructions.
 
 ## 6. Permission Ceiling and Disabled State
 

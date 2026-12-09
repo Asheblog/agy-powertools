@@ -11,9 +11,11 @@ import {
 import {
   createExternalAgentService,
   DEFAULT_WORKER_TIMEOUT_MS,
+  isSameWorkerRun,
   MAX_WORKER_TIMEOUT_MS,
   normalizeConversationId,
   parseExternalTarget,
+  readExternalSubagentSettings,
   resolveParentConversationId
 } from '../lib/external-agent.mjs';
 import {
@@ -312,7 +314,7 @@ export const TOOLS = [
   },
   {
     name: 'external_stop_worker',
-    description: 'Abort a running external subagent (子智能体 (Powertools)) by sessionId without waiting for the user to press Stop in the UI. Signals the in-process worker abort controller and writes a cross-process abort marker, then briefly waits for the worker to transition to aborted so wakeup batches stay consistent. Safe and idempotent: stopping an already finished, already aborted, or unknown worker returns ok: true with aborted: false and its current status instead of failing.',
+    description: 'Stop a running external worker by sessionId in the current verified conversation. A completed, aborted, or unknown worker is an idempotent no-op. Returns the actual status after briefly waiting for shutdown.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -426,7 +428,11 @@ function buildStillRunningPayload(sessionId, worker = null, job = null, wakeInfo
 function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
   const turns = Array.isArray(session?.turns) ? session.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  const status = session?.status || worker?.status || 'completed';
+  const sessionStatus = typeof session?.status === 'string' ? session.status : '';
+  const workerStatus = typeof worker?.status === 'string' ? worker.status : '';
+  const status = (sessionStatus && sessionStatus !== 'running')
+    ? sessionStatus
+    : (workerStatus || sessionStatus || 'completed');
   const ok = status === 'completed';
   const backend = session?.backend
     || worker?.backend
@@ -646,11 +652,12 @@ export function createExternalAgentMcpServer({
     }
   }
 
-  function readDiskDetail(sessionId) {
+  function readDiskDetail(sessionId, worker = null) {
     if (typeof service.getSessionDetail !== 'function') return null;
     try {
       const res = service.getSessionDetail({ sessionId });
-      return res?.ok ? res.session : null;
+      if (!res?.ok || (worker && !isSameWorkerRun(worker, res.session))) return null;
+      return res.session;
     } catch {
       return null;
     }
@@ -699,7 +706,7 @@ export function createExternalAgentMcpServer({
         role: live.role || member.role || 'External Worker'
       };
     }
-    const disk = readDiskDetail(sid);
+    const disk = readDiskDetail(sid, live);
     if (live || disk) {
       const status = live?.status || disk?.status || 'completed';
       return {
@@ -964,7 +971,7 @@ export function createExternalAgentMcpServer({
 
       latestWorker = statusRes.worker;
       if (latestWorker?.status !== 'running') {
-        const diskDetail = readDiskDetail(sessionId);
+        const diskDetail = readDiskDetail(sessionId, latestWorker);
         try { markBatchAcked({ dataDir, sessionId, runId: diskDetail?.runId || latestWorker?.runId || '', now }); } catch {}
         return normalizeDiskSessionResult(sessionId, diskDetail, latestWorker);
       }
@@ -987,7 +994,7 @@ export function createExternalAgentMcpServer({
       ? service.getWorkerStatus({ sessionId })
       : null;
     if (finalStatus?.found && finalStatus.worker?.status !== 'running') {
-      const diskDetail = readDiskDetail(sessionId);
+      const diskDetail = readDiskDetail(sessionId, finalStatus.worker);
       try { markBatchAcked({ dataDir, sessionId, runId: diskDetail?.runId || finalStatus.worker?.runId || '', now }); } catch {}
       return normalizeDiskSessionResult(sessionId, diskDetail, finalStatus.worker);
     }
@@ -1037,7 +1044,7 @@ export function createExternalAgentMcpServer({
       }
 
       const live = readLiveWorker(sid);
-      const disk = live?.status === 'running' ? null : readDiskDetail(sid);
+      const disk = live?.status === 'running' ? null : readDiskDetail(sid, live);
       if (!live && !disk) {
         missing.push({
           sessionId: sid,
@@ -1083,7 +1090,7 @@ export function createExternalAgentMcpServer({
         trackedJobs.push(job);
       } else if (!job) {
         const live = readLiveWorker(m.sessionId);
-        const disk = live?.status === 'running' ? null : readDiskDetail(m.sessionId);
+        const disk = live?.status === 'running' ? null : readDiskDetail(m.sessionId, live);
         if ((live?.status || disk?.status) === 'running') {
           hasDiskPending = true;
         }
@@ -1332,134 +1339,85 @@ export function createExternalAgentMcpServer({
     };
   }
 
-  // Acknowledge every armed batch that still references this worker WITHOUT acking sibling
-  // members: a single-worker auto batch flips to state "acked" (no spurious wake), while a
-  // multi-worker batch stays armed so the remaining members still deliver their coalesced wake.
-  function ackStopTargetBatches(sessionId) {
-    try {
-      markBatchAcked({ dataDir, sessionId, now });
-    } catch {}
-  }
-
-  function resolveStopWorkerStatus(sessionId, job) {
-    if (job?.done) {
-      const status = typeof job.result?.status === 'string' && job.result.status ? job.result.status : '';
-      if (status) return status;
+  async function handleStopWorker(args, { signal, meta }) {
+    const sessionId = normalizeSafeSessionId(args.sessionId);
+    if (sessionId.length < 4) {
+      return { ok: false, code: 'invalid-session-id', error: 'sessionId must be 4 to 128 letters, digits, dashes, or underscores, starting with a letter or digit' };
     }
-    const live = readLiveWorker(sessionId);
-    if (typeof live?.status === 'string' && live.status) return live.status;
-    const disk = readDiskDetail(sessionId);
-    if (typeof disk?.status === 'string' && disk.status) return disk.status;
-    return '';
-  }
-
-  async function handleStopWorker(args) {
-    const rawSessionId = typeof args?.sessionId === 'string' ? args.sessionId.trim() : '';
-    const cleanSessionId = normalizeSafeSessionId(rawSessionId);
-    if (!cleanSessionId) {
-      return {
-        ok: false,
-        code: 'invalid-session-id',
-        error: 'sessionId must be a non-empty session identifier (letters, digits, dashes, or underscores)'
-      };
+    const settings = readExternalSubagentSettings(dataDir);
+    if (!settings.enabled || !settings.externalSubagents) {
+      return { ok: false, code: 'disabled', error: 'Powertools external subagents are disabled in Settings.' };
     }
 
-    const reason = typeof args?.reason === 'string'
+    const owner = normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID) || resolveVerifiedWakeOwner({
+      dataDir,
+      toolName: 'external_stop_worker',
+      toolCallId: meta?.toolCallId ?? meta?.tool_call_id,
+      sessionId,
+      env,
+      now
+    }).conversationId;
+    if (!owner) {
+      return { ok: false, code: 'worker-owner-unverified', error: 'This conversation could not be verified. Use Stop in the Powertools UI.' };
+    }
+
+    const reason = typeof args.reason === 'string'
       ? args.reason.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_STOP_REASON_CHARS)
       : '';
     const reasonField = reason ? { reason } : {};
-
-    const job = backgroundJobs.get(cleanSessionId);
-    const jobRunning = Boolean(job && !job.done);
-    const liveWorker = readLiveWorker(cleanSessionId);
-    const liveStatus = typeof liveWorker?.status === 'string' ? liveWorker.status : '';
-    const liveRunning = !jobRunning && liveStatus === 'running';
-
-    if (!jobRunning && !liveRunning) {
-      const currentStatus = resolveStopWorkerStatus(cleanSessionId, job);
-      if (!currentStatus) {
-        return {
-          ok: true,
-          sessionId: cleanSessionId,
-          aborted: false,
-          status: 'not-running',
-          ...reasonField,
-          message: `No worker is running or recorded for sessionId ${cleanSessionId}; nothing to stop.`
-        };
-      }
-      return {
-        ok: true,
-        sessionId: cleanSessionId,
-        aborted: false,
-        status: currentStatus,
-        ...reasonField,
-        message: `Worker ${cleanSessionId} is not running (status: ${currentStatus}); nothing to stop.`
-      };
+    const getWorker = () => {
+      const worker = readLiveWorker(sessionId) || readDiskDetail(sessionId);
+      if (worker?.sessionId !== sessionId || normalizeConversationId(worker.parentConversationId) !== owner) return null;
+      return worker;
+    };
+    const worker = getWorker();
+    const runId = normalizeSafeSessionId(worker?.runId);
+    const noOp = (status = 'not-running') => ({
+      ok: true,
+      sessionId,
+      aborted: false,
+      status,
+      ...reasonField
+    });
+    if (worker?.status !== 'running') return noOp(worker?.status);
+    if (!runId) {
+      return { ok: false, code: 'worker-run-unverified', error: 'This worker run could not be verified. Use Stop in the Powertools UI.' };
     }
-
+    if (signal?.aborted) return { ok: false, code: 'ABORT_ERR', error: 'Stop request cancelled' };
     if (typeof service.abortWorker !== 'function') {
-      return {
-        ok: false,
-        code: 'abort-unsupported',
-        error: 'This external agent service does not support aborting workers'
-      };
+      return { ok: false, code: 'abort-unsupported', error: 'This external agent service does not support aborting workers' };
     }
 
-    // Acknowledge any armed wakeup batch that covers this worker BEFORE signalling the abort:
-    // the caller already knows the worker is being stopped, so a reactive wakeup for it would be a
-    // spurious duplicate. Single-worker auto batches flip to "acked" (no push at all), while
-    // multi-member batches stay armed so the remaining workers still deliver one coalesced wake.
-    ackStopTargetBatches(cleanSessionId);
+    const result = service.abortWorker({ sessionId, expectedRunId: runId, ownerConversationId: owner });
+    if (!result?.ok) {
+      return { ok: false, code: result?.code || 'abort-failed', error: result?.error || 'Could not signal the worker' };
+    }
+    const statusForRun = () => {
+      const current = getWorker();
+      return current?.runId === runId ? current.status : 'not-running';
+    };
+    if (!result.signaled) return noOp(result.status || statusForRun());
 
-    let signaled = false;
     try {
-      const abortRes = service.abortWorker({ sessionId: cleanSessionId });
-      if (abortRes?.ok === false) {
-        return {
-          ok: false,
-          code: abortRes.code || 'abort-failed',
-          error: abortRes.error || `Could not abort worker ${cleanSessionId}`
-        };
-      }
-      signaled = true;
-    } catch (err) {
-      return {
-        ok: false,
-        code: err?.code || 'abort-failed',
-        error: err?.message || String(err)
-      };
+      markBatchAcked({ dataDir, sessionId, runId, ownerConversationId: owner, now });
+    } catch {}
+
+    const deadline = performance.now() + STOP_WORKER_SETTLE_TIMEOUT_MS;
+    let status = statusForRun();
+    while (status === 'running' && !signal?.aborted && performance.now() < deadline) {
+      await sleepWithAbort(STOP_WORKER_POLL_MS, signal);
+      status = statusForRun();
     }
-
-    // Bounded settle: let an in-process job transition to a terminal state so the response
-    // reports the real status instead of racing the worker shutdown.
-    if (jobRunning && job?.promise) {
-      const settled = job.promise.then(() => 'settled', () => 'settled');
-      await settleWithin(settled, STOP_WORKER_SETTLE_TIMEOUT_MS);
-    } else if (liveRunning) {
-      const deadline = now() + STOP_WORKER_SETTLE_TIMEOUT_MS;
-      while (now() < deadline) {
-        await sleepWithAbort(STOP_WORKER_POLL_MS, null);
-        const current = readLiveWorker(cleanSessionId);
-        if (!current || current.status !== 'running') break;
-      }
-    }
-
-    // Clear any batch state that was armed concurrently while the abort was settling.
-    ackStopTargetBatches(cleanSessionId);
-
-    const status = resolveStopWorkerStatus(cleanSessionId, backgroundJobs.get(cleanSessionId)) || 'aborted';
-    const stillRunning = status === 'running';
-
     return {
       ok: true,
-      sessionId: cleanSessionId,
-      aborted: signaled,
+      sessionId,
+      aborted: true,
       status,
       ...reasonField,
-      ...(stillRunning ? { stillRunning: true } : {}),
-      message: stillRunning
-        ? `Abort was signalled for worker ${cleanSessionId}, but it is still shutting down. Call external_stop_worker again or external_worker_run({ sessionId, waitOnly: true }) to confirm it stopped.`
-        : `Worker ${cleanSessionId} is stopped (status: ${status}). Its wakeup batch was acknowledged, so no duplicate wakeup will be sent; call external_worker_run({ sessionId, waitOnly: true }) if you need its final output.`
+      ...(status === 'running' ? { stillRunning: true } : {}),
+      message: status === 'running'
+        ? 'Abort was signalled. Use external_worker_run with waitOnly to wait for shutdown.'
+        : `Worker status after signalling abort: ${status}.`
     };
   }
 
@@ -1512,7 +1470,7 @@ export function createExternalAgentMcpServer({
         ? service.getWorkerStatus({ sessionId: cleanSessionId })
         : null;
       const worker = statusRes?.found ? statusRes.worker : null;
-      const diskDetail = worker?.status === 'running' ? null : readDiskDetail(cleanSessionId);
+      const diskDetail = worker?.status === 'running' ? null : readDiskDetail(cleanSessionId, worker);
 
       if (!statusRes?.found && !diskDetail) {
         return {
@@ -1862,7 +1820,7 @@ export function createExternalAgentMcpServer({
       } else if (name === 'external_wait_workers') {
         payload = await handleExternalWaitWorkers(args, { signal });
       } else if (name === 'external_stop_worker') {
-        payload = await handleStopWorker(args);
+        payload = await handleStopWorker(args, { signal, meta: params?._meta });
       } else {
         return {
           isError: true,
