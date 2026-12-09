@@ -41,6 +41,9 @@ export const DEFAULT_WAIT_MS = 120_000;
 export const MIN_WAIT_MS = 50;
 export const MAX_WAIT_MS = 150_000;
 export const MAX_FINISHED_BACKGROUND_JOBS = 64;
+export const STOP_WORKER_SETTLE_TIMEOUT_MS = 2_000;
+const STOP_WORKER_POLL_MS = 25;
+const MAX_STOP_REASON_CHARS = 200;
 
 const STILL_RUNNING_MESSAGE = 'Worker is still running in the background. Call external_worker_run({ sessionId, waitOnly: true }) to continue waiting without restarting.';
 const LIST_WORKERS_WAIT_HINT = 'Active workers continue running in the background across MCP calls. Call external_wait_workers({ members, until: "all", waitMs: 0 }) to await a batch with coalesced native wakeup, or external_worker_run({ sessionId, waitOnly: true }) to continue waiting for any active worker without restarting it.';
@@ -304,6 +307,25 @@ export const TOOLS = [
           description: 'When true (default), arm native Antigravity reactive wakeup when members are still pending.'
         }
       },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'external_stop_worker',
+    description: 'Abort a running external subagent (子智能体 (Powertools)) by sessionId without waiting for the user to press Stop in the UI. Signals the in-process worker abort controller and writes a cross-process abort marker, then briefly waits for the worker to transition to aborted so wakeup batches stay consistent. Safe and idempotent: stopping an already finished, already aborted, or unknown worker returns ok: true with aborted: false and its current status instead of failing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Session ID of the external worker to stop, as returned by external_worker_run or external_list_workers.'
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional short reason for stopping the worker, echoed back in the response.'
+        }
+      },
+      required: ['sessionId'],
       additionalProperties: false
     }
   }
@@ -1310,6 +1332,137 @@ export function createExternalAgentMcpServer({
     };
   }
 
+  // Acknowledge every armed batch that still references this worker WITHOUT acking sibling
+  // members: a single-worker auto batch flips to state "acked" (no spurious wake), while a
+  // multi-worker batch stays armed so the remaining members still deliver their coalesced wake.
+  function ackStopTargetBatches(sessionId) {
+    try {
+      markBatchAcked({ dataDir, sessionId, now });
+    } catch {}
+  }
+
+  function resolveStopWorkerStatus(sessionId, job) {
+    if (job?.done) {
+      const status = typeof job.result?.status === 'string' && job.result.status ? job.result.status : '';
+      if (status) return status;
+    }
+    const live = readLiveWorker(sessionId);
+    if (typeof live?.status === 'string' && live.status) return live.status;
+    const disk = readDiskDetail(sessionId);
+    if (typeof disk?.status === 'string' && disk.status) return disk.status;
+    return '';
+  }
+
+  async function handleStopWorker(args) {
+    const rawSessionId = typeof args?.sessionId === 'string' ? args.sessionId.trim() : '';
+    const cleanSessionId = normalizeSafeSessionId(rawSessionId);
+    if (!cleanSessionId) {
+      return {
+        ok: false,
+        code: 'invalid-session-id',
+        error: 'sessionId must be a non-empty session identifier (letters, digits, dashes, or underscores)'
+      };
+    }
+
+    const reason = typeof args?.reason === 'string'
+      ? args.reason.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_STOP_REASON_CHARS)
+      : '';
+    const reasonField = reason ? { reason } : {};
+
+    const job = backgroundJobs.get(cleanSessionId);
+    const jobRunning = Boolean(job && !job.done);
+    const liveWorker = readLiveWorker(cleanSessionId);
+    const liveStatus = typeof liveWorker?.status === 'string' ? liveWorker.status : '';
+    const liveRunning = !jobRunning && liveStatus === 'running';
+
+    if (!jobRunning && !liveRunning) {
+      const currentStatus = resolveStopWorkerStatus(cleanSessionId, job);
+      if (!currentStatus) {
+        return {
+          ok: true,
+          sessionId: cleanSessionId,
+          aborted: false,
+          status: 'not-running',
+          ...reasonField,
+          message: `No worker is running or recorded for sessionId ${cleanSessionId}; nothing to stop.`
+        };
+      }
+      return {
+        ok: true,
+        sessionId: cleanSessionId,
+        aborted: false,
+        status: currentStatus,
+        ...reasonField,
+        message: `Worker ${cleanSessionId} is not running (status: ${currentStatus}); nothing to stop.`
+      };
+    }
+
+    if (typeof service.abortWorker !== 'function') {
+      return {
+        ok: false,
+        code: 'abort-unsupported',
+        error: 'This external agent service does not support aborting workers'
+      };
+    }
+
+    // Acknowledge any armed wakeup batch that covers this worker BEFORE signalling the abort:
+    // the caller already knows the worker is being stopped, so a reactive wakeup for it would be a
+    // spurious duplicate. Single-worker auto batches flip to "acked" (no push at all), while
+    // multi-member batches stay armed so the remaining workers still deliver one coalesced wake.
+    ackStopTargetBatches(cleanSessionId);
+
+    let signaled = false;
+    try {
+      const abortRes = service.abortWorker({ sessionId: cleanSessionId });
+      if (abortRes?.ok === false) {
+        return {
+          ok: false,
+          code: abortRes.code || 'abort-failed',
+          error: abortRes.error || `Could not abort worker ${cleanSessionId}`
+        };
+      }
+      signaled = true;
+    } catch (err) {
+      return {
+        ok: false,
+        code: err?.code || 'abort-failed',
+        error: err?.message || String(err)
+      };
+    }
+
+    // Bounded settle: let an in-process job transition to a terminal state so the response
+    // reports the real status instead of racing the worker shutdown.
+    if (jobRunning && job?.promise) {
+      const settled = job.promise.then(() => 'settled', () => 'settled');
+      await settleWithin(settled, STOP_WORKER_SETTLE_TIMEOUT_MS);
+    } else if (liveRunning) {
+      const deadline = now() + STOP_WORKER_SETTLE_TIMEOUT_MS;
+      while (now() < deadline) {
+        await sleepWithAbort(STOP_WORKER_POLL_MS, null);
+        const current = readLiveWorker(cleanSessionId);
+        if (!current || current.status !== 'running') break;
+      }
+    }
+
+    // Clear any batch state that was armed concurrently while the abort was settling.
+    ackStopTargetBatches(cleanSessionId);
+
+    const status = resolveStopWorkerStatus(cleanSessionId, backgroundJobs.get(cleanSessionId)) || 'aborted';
+    const stillRunning = status === 'running';
+
+    return {
+      ok: true,
+      sessionId: cleanSessionId,
+      aborted: signaled,
+      status,
+      ...reasonField,
+      ...(stillRunning ? { stillRunning: true } : {}),
+      message: stillRunning
+        ? `Abort was signalled for worker ${cleanSessionId}, but it is still shutting down. Call external_stop_worker again or external_worker_run({ sessionId, waitOnly: true }) to confirm it stopped.`
+        : `Worker ${cleanSessionId} is stopped (status: ${status}). Its wakeup batch was acknowledged, so no duplicate wakeup will be sent; call external_worker_run({ sessionId, waitOnly: true }) if you need its final output.`
+    };
+  }
+
   async function handleExternalWorkerRun(args, { signal, onProgress, meta = null }) {
     const waitOnly = args.waitOnly === true;
     const waitMs = normalizeWaitMs(args.waitMs, args.async === true);
@@ -1708,6 +1861,8 @@ export function createExternalAgentMcpServer({
         });
       } else if (name === 'external_wait_workers') {
         payload = await handleExternalWaitWorkers(args, { signal });
+      } else if (name === 'external_stop_worker') {
+        payload = await handleStopWorker(args);
       } else {
         return {
           isError: true,

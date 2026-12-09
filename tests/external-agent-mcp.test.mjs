@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createExternalAgentService } from '../lib/external-agent.mjs';
+import { createOrUpdateBatch, evaluateBatchWakeup, readBatch } from '../lib/external-wakeup.mjs';
 import { createExternalAgentMcpServer } from '../scripts/external-agent-mcp.mjs';
 
 test('MCP stdio shutdown cancels an in-flight call and its worker without clobbering another process', { timeout: 10_000 }, async t => {
@@ -307,6 +308,289 @@ test('Issue #422: MCP server exposes lock guidance and enforces configured targe
   assert.equal(unlockedPayload.targetLocked, undefined);
   assert.equal(unlockedPayload.effortLocked, undefined);
   assert.deepEqual(seenCalls.at(-1), { model: 'model-other', reasoningEffort: 'low' });
+});
+
+test('external_stop_worker: schema, sessionId validation, real abort of a hanging worker, and idempotent repeat', { timeout: 30_000 }, async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-stop-'));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'p1::gpt-test',
+    externalPermission: 'workspace-write'
+  }));
+  writeFileSync(join(dataDir, 'ai-providers.json'), JSON.stringify({
+    providers: [{ id: 'p1', name: 'Direct', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test', models: ['gpt-test'] }]
+  }));
+
+  const providerStore = {
+    list: () => [{ id: 'p1', name: 'Direct', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test', models: ['gpt-test'] }],
+    get: id => (id === 'p1' ? { id: 'p1', name: 'Direct', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test', models: ['gpt-test'] } : null),
+    resolveModel: ref => ({
+      ok: true,
+      provider: { id: 'p1', name: 'Direct', protocol: 'openai' },
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: String(ref || '').split('::')[1]
+    }),
+    resolveModelAsync: async ref => providerStore.resolveModel(ref)
+  };
+
+  let observedSignal = null;
+  let turnStarted = 0;
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore,
+    listCodexModelsFn: async () => ({ available: false, path: '', defaultModel: '', models: [] }),
+    completeAgentTurnFn: async ({ messages, signal }) => {
+      turnStarted += 1;
+      observedSignal = signal;
+      if (String(messages?.[0]?.content || '') !== 'HANG_FOREVER') {
+        return { ok: true, text: 'Quick task done.', thinking: '', toolCalls: [], usage: { inputTokens: 10, outputTokens: 5 } };
+      }
+      return await new Promise((resolveTurn, rejectTurn) => {
+        // Keep a ref'd handle while the simulated network turn is in flight so Node's test
+        // runner does not trigger beforeExit while waiting for the unref'd abort poller.
+        const keepAlive = setTimeout(() => {
+          resolveTurn({ ok: true, text: 'Hanging fallback', thinking: '', toolCalls: [] });
+        }, 20_000);
+        const onAbort = () => {
+          clearTimeout(keepAlive);
+          const err = new Error('Aborted by user');
+          err.name = 'AbortError';
+          err.code = 'ABORT_ERR';
+          rejectTurn(err);
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  });
+
+  const mcp = createExternalAgentMcpServer({ service, dataDir });
+  t.after(async () => { await mcp.shutdown({ abortActive: true, graceMs: 0, settleTimeoutMs: 500 }); });
+
+  const callTool = async (name, args) => {
+    const res = await mcp.handleToolCall({ name, arguments: args });
+    return { isError: res.isError, payload: JSON.parse(res.content[0].text) };
+  };
+
+  // 1. tools/list advertises external_stop_worker with the documented schema
+  const stopTool = mcp.tools.find(item => item.name === 'external_stop_worker');
+  assert.ok(stopTool, 'external_stop_worker must be exported in TOOLS');
+  assert.deepEqual(stopTool.inputSchema.required, ['sessionId']);
+  assert.equal(stopTool.inputSchema.properties.sessionId.type, 'string');
+  assert.equal(stopTool.inputSchema.properties.reason.type, 'string');
+  assert.equal(stopTool.inputSchema.additionalProperties, false);
+  assert.match(stopTool.description, /idempotent/i);
+  assert.match(stopTool.description, /sessionId/);
+
+  // 2. Missing / invalid sessionId is rejected with a coded error
+  const missing = await callTool('external_stop_worker', {});
+  assert.equal(missing.isError, true);
+  assert.equal(missing.payload.ok, false);
+  assert.equal(missing.payload.code, 'invalid-session-id');
+
+  const blank = await callTool('external_stop_worker', { sessionId: '   ' });
+  assert.equal(blank.payload.ok, false);
+  assert.equal(blank.payload.code, 'invalid-session-id');
+
+  const malformed = await callTool('external_stop_worker', { sessionId: 'bad id!!/../x' });
+  assert.equal(malformed.payload.ok, false);
+  assert.equal(malformed.payload.code, 'invalid-session-id');
+
+  // 3. Unknown-but-valid sessionId is a non-fatal no-op (status: not-running)
+  const unknown = await callTool('external_stop_worker', { sessionId: 'ext_not_a_real_session' });
+  assert.equal(unknown.isError, false);
+  assert.equal(unknown.payload.ok, true);
+  assert.equal(unknown.payload.aborted, false);
+  assert.equal(unknown.payload.status, 'not-running');
+
+  // 4. Launch a hanging background worker, then stop it by sessionId
+  const launch = await callTool('external_worker_run', {
+    prompt: 'HANG_FOREVER',
+    cwd,
+    role: 'Hanging Worker',
+    async: true
+  });
+  assert.equal(launch.isError, false);
+  assert.equal(launch.payload.stillRunning, true);
+  const sessionId = launch.payload.sessionId;
+  assert.ok(sessionId);
+  assert.equal(turnStarted, 1);
+  assert.equal(observedSignal?.aborted, false);
+  assert.equal(mcp.backgroundJobs.get(sessionId)?.done, false);
+
+  const stop = await callTool('external_stop_worker', { sessionId, reason: 'no longer needed' });
+  assert.equal(stop.isError, false, stop.payload.error);
+  assert.equal(stop.payload.ok, true);
+  assert.equal(stop.payload.sessionId, sessionId);
+  assert.equal(stop.payload.aborted, true);
+  assert.equal(stop.payload.status, 'aborted');
+  assert.equal(stop.payload.reason, 'no longer needed');
+  assert.match(stop.payload.message, /stopped/i);
+  assert.equal(observedSignal?.aborted, true, 'abort controller must be signalled');
+  assert.equal(mcp.backgroundJobs.get(sessionId)?.done, true);
+
+  // Worker transitions to aborted both on disk and through the wait tool
+  assert.equal(service.getSessionDetail({ sessionId }).session.status, 'aborted');
+  const waited = await callTool('external_wait_workers', { members: [{ sessionId }], waitMs: 0 });
+  assert.equal(waited.payload.ready, true);
+  assert.equal(waited.payload.results.length, 1);
+  assert.equal(waited.payload.results[0].status, 'aborted');
+  assert.equal(waited.payload.results[0].ok, false);
+
+  // 5. A second stop call is idempotent: ok: true, aborted: false, current status reported
+  const stopAgain = await callTool('external_stop_worker', { sessionId });
+  assert.equal(stopAgain.isError, false);
+  assert.equal(stopAgain.payload.ok, true);
+  assert.equal(stopAgain.payload.sessionId, sessionId);
+  assert.equal(stopAgain.payload.aborted, false);
+  assert.equal(stopAgain.payload.status, 'aborted');
+  assert.equal(stopAgain.payload.reason, undefined);
+
+  // 6. Stopping an already-completed worker is also a clean no-op
+  const quick = await callTool('external_worker_run', { prompt: 'QUICK', cwd, waitMs: 5000 });
+  assert.equal(quick.payload.ok, true);
+  assert.equal(quick.payload.status, 'completed');
+  const stopCompleted = await callTool('external_stop_worker', { sessionId: quick.payload.sessionId });
+  assert.equal(stopCompleted.isError, false);
+  assert.equal(stopCompleted.payload.ok, true);
+  assert.equal(stopCompleted.payload.aborted, false);
+  assert.equal(stopCompleted.payload.status, 'completed');
+});
+
+test('external_stop_worker acknowledges only the stopped member so single-worker wakes are suppressed but batch wakes stay armed', { timeout: 20_000 }, async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-stop-wake-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: true }));
+
+  const soloSid = 'ext_stop_solo';
+  const peerSid = 'ext_stop_peer';
+  const pending = new Map();
+  const service = {
+    allocateSessionId: () => soloSid,
+    listWorkers: async () => ({ ok: true, enabled: true, activeWorkers: [], recentWorkers: [] }),
+    getWorkerStatus: ({ sessionId } = {}) => (sessionId === peerSid
+      ? { ok: true, found: true, worker: { sessionId, runId: 'run_stop_peer', status: 'running', phase: 'running', role: 'Peer' } }
+      : { ok: true, found: false }),
+    getSessionDetail: () => ({ ok: false }),
+    runWorker({ initialSessionId }) {
+      return new Promise(resolveJob => {
+        pending.set(initialSessionId, () => resolveJob({
+          ok: false,
+          status: 'aborted',
+          sessionId: initialSessionId,
+          code: 'ABORT_ERR',
+          error: 'Aborted by user'
+        }));
+      });
+    },
+    abortWorker({ sessionId }) {
+      const release = pending.get(sessionId);
+      if (!release) return { ok: true, sessionId, signaled: false, inProcess: false };
+      pending.delete(sessionId);
+      release();
+      return { ok: true, sessionId, signaled: true, inProcess: true };
+    }
+  };
+
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+  const callTool = async (name, args) => {
+    const res = await mcp.handleToolCall({ name, arguments: args });
+    return { isError: res.isError, payload: JSON.parse(res.content[0].text) };
+  };
+
+  const launch = await callTool('external_worker_run', {
+    prompt: 'WORKER_TO_STOP',
+    cwd: dataDir,
+    role: 'Solo',
+    async: true,
+    notifyOnComplete: false
+  });
+  assert.equal(launch.isError, false, launch.payload.error);
+  assert.equal(launch.payload.stillRunning, true);
+  const runningSid = launch.payload.sessionId;
+  const runId = launch.payload.runId || '';
+  assert.equal(runningSid, soloSid);
+
+  // Single-worker (auto) batch: stopping the only member must suppress the pending wake entirely.
+  const soloBatchId = 'batch_stop_solo';
+  const soloBatch = createOrUpdateBatch({
+    dataDir,
+    batchId: soloBatchId,
+    members: [{ sessionId: runningSid, role: 'Solo' }],
+    until: 'all',
+    ownerConversationId: 'conv-stop-owner',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  assert.equal(soloBatch.state, 'armed');
+
+  // Multi-worker batch: the sibling worker must keep the batch armed after the stop.
+  const multiBatchId = 'batch_stop_multi';
+  const multiBatch = createOrUpdateBatch({
+    dataDir,
+    batchId: multiBatchId,
+    members: [
+      { sessionId: runningSid, role: 'Solo' },
+      { sessionId: peerSid, runId: 'run_stop_peer', role: 'Peer' }
+    ],
+    until: 'all',
+    ownerConversationId: 'conv-stop-owner',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  assert.equal(multiBatch.state, 'armed');
+
+  const stop = await callTool('external_stop_worker', { sessionId: runningSid, reason: 'cancelled by user' });
+  assert.equal(stop.isError, false, stop.payload.error);
+  assert.equal(stop.payload.aborted, true);
+  assert.equal(stop.payload.status, 'aborted');
+  assert.equal(stop.payload.reason, 'cancelled by user');
+
+  const soloAfter = readBatch({ dataDir, batchId: soloBatchId });
+  assert.equal(soloAfter.state, 'acked', 'Single-worker wake must be acknowledged, not dispatched');
+  const soloEval = evaluateBatchWakeup({
+    dataDir,
+    batchId: soloBatchId,
+    memberStatuses: { [runningSid]: { status: 'aborted', runId } }
+  });
+  assert.equal(soloEval.shouldDispatch, false);
+
+  const multiAfter = readBatch({ dataDir, batchId: multiBatchId });
+  assert.equal(multiAfter.state, 'armed', 'Sibling workers must keep the multi-worker batch armed');
+  assert.deepEqual(multiAfter.ackedSessionIds, [runningSid]);
+  const peerPendingEval = evaluateBatchWakeup({
+    dataDir,
+    batchId: multiBatchId,
+    memberStatuses: {
+      [runningSid]: { status: 'aborted', runId },
+      [peerSid]: { status: 'running', runId: 'run_stop_peer' }
+    }
+  });
+  assert.equal(peerPendingEval.shouldDispatch, false, 'No wake while the peer is still running');
+
+  // Once the peer finishes, exactly one coalesced wake still fires with both members terminal.
+  const peerDoneEval = evaluateBatchWakeup({
+    dataDir,
+    batchId: multiBatchId,
+    memberStatuses: {
+      [runningSid]: { status: 'aborted', runId },
+      [peerSid]: { status: 'completed', runId: 'run_stop_peer' }
+    }
+  });
+  assert.equal(peerDoneEval.shouldDispatch, true);
+  assert.equal(peerDoneEval.ready.length, 2);
+  assert.deepEqual(peerDoneEval.ready.map(r => r.status).sort(), ['aborted', 'completed']);
+
+  await mcp.shutdown({ abortActive: true, graceMs: 0, settleTimeoutMs: 500 });
 });
 
 test('external_worker_run exposes and forwards contextWindow overrides and reset on launch and resume', async t => {
