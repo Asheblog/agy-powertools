@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +26,7 @@ import {
   sendTeamMessage,
   summarizeTeam,
   teamFilePath,
+  teamLockPath,
   updateTeamMemberStatus,
   waitForTeamUpdate
 } from '../lib/external-team.mjs';
@@ -69,11 +71,67 @@ test('safe id normalization rejects path traversal and unsafe characters', () =>
   assert.equal(normalizeSafeTeamId('a'.repeat(65)), '');
   assert.equal(normalizeSafeTeamId('a'.repeat(64)), 'a'.repeat(64));
   assert.equal(normalizeSafeTeamId(42), '');
+  assert.equal(normalizeSafeTeamId('NuL'), '');
   assert.equal(normalizeSafeTaskId('t1'), 't1');
   assert.equal(normalizeSafeTaskId('../t1'), '');
   assert.equal(normalizeSafeMemberName('alpha'), 'alpha');
   assert.equal(normalizeSafeMemberName('alpha worker'), '');
   assert.equal(normalizeSafeMemberName('C:\\Windows'), '');
+});
+
+test('contended board lock leaves the existing task and lock unchanged', t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const teamId = 'contended';
+  createTeam({ dataDir, teamId, title: 'Board', tasks: [{ id: 'first', title: 'First' }] });
+  const lockPath = teamLockPath(dataDir, teamId);
+  writeFileSync(lockPath, 'another writer', { flag: 'wx' });
+  assert.equal(claimTeamTask({ dataDir, teamId, memberName: 'member' }).code, 'team-lock-busy');
+  assert.equal(getTeam({ dataDir, teamId }).team.tasks[0].status, 'pending');
+  assert.equal(readFileSync(lockPath, 'utf8'), 'another writer');
+});
+
+test('a failed dependency blocks the whole downstream chain', t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const teamId = 'chain';
+  createTeam({ dataDir, teamId, title: 'Board', tasks: [
+    { id: 'first', title: 'First' },
+    { id: 'second', title: 'Second', blockedBy: ['first'] },
+    { id: 'third', title: 'Third', blockedBy: ['second'] }
+  ] });
+  const memberName = 'member';
+  claimTeamTask({ dataDir, teamId, memberName, taskId: 'first' });
+  const failed = failTeamTask({ dataDir, teamId, memberName, taskId: 'first', error: 'Blocked' });
+  assert.equal(failed.teamStatus, 'failed');
+  assert.equal(getTeam({ dataDir, teamId }).team.tasks[2].blockedByFailed, true);
+});
+
+test('an explicit claim respects assignment just like automatic selection', t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const teamId = 'assignment';
+  createTeam({ dataDir, teamId, title: 'Board', tasks: [{ id: 'first', title: 'First', assignedTo: 'peer' }] });
+  assert.equal(claimTeamTask({ dataDir, teamId, memberName: 'member', taskId: 'first' }).code, 'task-assigned-to-peer');
+  assert.equal(claimTeamTask({ dataDir, teamId, memberName: 'peer', taskId: 'first' }).ok, true);
+});
+
+test('a finished host process cannot leave a claimed task in progress', async t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const teamId = 'exited';
+  createTeam({ dataDir, teamId, title: 'Board', tasks: [{ id: 'first', title: 'First' }] });
+  const script = [
+    'import { registerTeamMember, claimTeamTask } from ' + JSON.stringify(new URL('../lib/external-team.mjs', import.meta.url).href),
+    'const options = { dataDir: process.argv[1], teamId: "exited", memberName: "runner", sessionId: "ext_runner" };',
+    'if (!registerTeamMember({ ...options, runId: "run_original" }).ok || !claimTeamTask(options).ok) process.exitCode = 1;'
+  ].join('\n');
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, dataDir], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  const result = await waitForTeamUpdate({ dataDir, teamId, memberName: 'peer', waitMs: 500 });
+  assert.equal(result.reason, 'terminal');
+  assert.equal(result.teamStatus, 'failed');
+  assert.equal(getTeam({ dataDir, teamId }).team.tasks[0].status, 'failed');
 });
 
 test('DAG validation rejects duplicate ids, unknown dependencies, and cycles', () => {
@@ -621,6 +679,10 @@ test('member registration, team listing, and deletion behave like the UI expects
     const idle = registerTeamMember({ dataDir, teamId: 'team_one', memberName: 'alpha', status: 'idle', now: clock.now });
     assert.equal(idle.member.status, 'idle');
     assert.equal(idle.summary.runningMembers, 0);
+
+    const sent = sendTeamMessage({ dataDir, teamId: 'team_one', from: 'alpha', to: 'beta', body: 'Handoff', now: clock.now });
+    assert.equal(sent.ok, true, sent.error);
+    assert.equal(sent.summary.runningMembers, 0);
 
     // updateTeamMemberStatus can fail the tasks the crashed worker still owns.
     assert.equal(claimTeamTask({ dataDir, teamId: 'team_one', memberName: 'alpha', sessionId: 'ext_alpha', now: clock.now }).ok, true);

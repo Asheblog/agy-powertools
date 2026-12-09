@@ -3596,6 +3596,89 @@ function makeDirectWorkerFixture(t, {
   return { dataDir, cwd, providerStore, service, sessionPath, readSession };
 }
 
+test('team worker that finishes without closing a claim does not strand downstream tasks', async t => {
+  let turns = 0;
+  const { service, cwd } = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => ++turns === 1
+      ? { ok: true, toolCalls: [{ id: 'claim', name: 'team_claim_task', arguments: { taskId: 'first' } }] }
+      : { ok: true, text: 'Stopping without completing the task.' }
+  });
+  const { teamId } = service.createTeam({ title: 'Tasks', cwd, tasks: [
+    { id: 'first', title: 'First' },
+    { id: 'second', title: 'Second', blockedBy: ['first'] }
+  ] });
+  const result = await service.runWorker({ cwd, teamId, memberName: 'runner', prompt: 'Start first.' });
+  assert.equal(result.ok, true);
+  const { team } = service.getTeamStatus({ teamId });
+  assert.equal(team.tasks[0].status, 'failed');
+  assert.equal(team.tasks[1].blockedByFailed, true);
+  assert.equal(team.status, 'failed');
+});
+
+test('resuming a team worker retains its original team and member identity', async t => {
+  let turns = 0;
+  const { service, cwd } = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => ({ ok: true, text: 'Turn ' + ++turns })
+  });
+  const tasks = [{ id: 'first', title: 'First' }];
+  const first = service.createTeam({ title: 'First team', cwd, tasks });
+  const second = service.createTeam({ title: 'Second team', cwd, tasks });
+  const started = await service.runWorker({ cwd, teamId: first.teamId, memberName: 'runner', prompt: 'Start.' });
+  assert.equal(started.ok, true);
+  const options = { sessionId: started.sessionId, prompt: 'Continue.' };
+  assert.equal((await service.continueWorker({ ...options, teamId: second.teamId })).code, 'team-identity-mismatch');
+  assert.equal((await service.continueWorker({ ...options, memberName: 'other' })).code, 'team-identity-mismatch');
+  assert.equal(turns, 1);
+  const resumed = await service.continueWorker(options);
+  assert.equal(resumed.teamId, first.teamId);
+  assert.equal(resumed.memberName, 'runner');
+  assert.equal(turns, 2);
+});
+
+test('team wait does not outlive the worker deadline', async t => {
+  let waitRequested = false;
+  const { service, cwd, readSession } = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => {
+      waitRequested = true;
+      return { ok: true, toolCalls: [{ id: 'wait', name: 'team_wait_for_update', arguments: { waitMs: 1800 } }] };
+    }
+  });
+  const { teamId } = service.createTeam({ title: 'Tasks', cwd, tasks: [
+    { id: 'first', title: 'First', assignedTo: 'peer' }
+  ] });
+  const result = await service.runWorker({ cwd, teamId, memberName: 'runner', prompt: 'Wait.', timeoutMs: 500 });
+  assert.equal(waitRequested, true);
+  assert.equal(result.code, 'TIMEOUT');
+  const tool = readSession(result.sessionId).turns[0].steps[0].toolCalls[0];
+  assert.match(tool.summary, /aborted/);
+});
+
+test('concurrent workers cannot register the same team member', async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let calls = 0;
+  const { service, cwd } = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => {
+      if (++calls === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return { ok: true, text: 'Done.' };
+    }
+  });
+  const { teamId } = service.createTeam({ title: 'Tasks', cwd, tasks: [{ id: 'first', title: 'First' }] });
+  const options = { cwd, teamId, memberName: 'runner', prompt: 'Start.' };
+  const initial = service.runWorker(options);
+  await entered.promise;
+  try {
+    assert.equal((await service.runWorker(options)).code, 'team-member-busy');
+    assert.equal(calls, 1);
+  } finally {
+    release.resolve();
+    await initial;
+  }
+});
+
 test('Direct API workers run past 32 steps by default with unbounded progress', async t => {
   let modelTurns = 0;
   const progress = [];

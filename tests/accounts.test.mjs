@@ -9930,13 +9930,16 @@ test('SubagentWorkspaceView adds a Tasks board / Workers switch only when shared
   }];
   const workerStatus = { active: [], recent: [{ sessionId: 'sub_planner', role: 'Planner', status: 'completed', parentConversationId: '' }] };
   const pendingEffects = [];
+  const teamPolls = [];
+  let teamListCalls = 0;
   const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
     externalWorkers: () => workerStatus,
     getExternalWorkerStatus: async () => workerStatus,
     getExternalWorkerDetail: async () => ({ ok: true, session: null }),
-    listExternalTeams: async () => ({ ok: true, teams }),
+    listExternalTeams: async () => { teamListCalls++; return { ok: true, teams }; },
     getExternalTeamDetail: async teamId => ({ ok: true, teamId, team: teams[0] }),
-    useEffect: fn => { pendingEffects.push(fn); }
+    useEffect: fn => { pendingEffects.push(fn); },
+    setInterval: (fn, delay) => { if (delay === 8000) teamPolls.push(fn); return 1; }
   });
   const settle = async () => {
     for (const fn of pendingEffects.splice(0)) { try { fn(); } catch {} }
@@ -9947,6 +9950,9 @@ test('SubagentWorkspaceView adds a Tasks board / Workers switch only when shared
   ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
   await settle();
   const tree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  const beforePoll = teamListCalls;
+  teamPolls.at(-1)();
+  assert.ok(teamListCalls > beforePoll, 'the open workspace polls for newly created teams');
   const switchEl = ui.find(tree, 'agy-subws-pane-switch');
   assert.ok(switchEl, 'pane switch must render once teams exist');
   assert.equal(ui.find(tree, 'agy-subws-pane-teams').props['aria-pressed'], false, 'Workers is the default pane');

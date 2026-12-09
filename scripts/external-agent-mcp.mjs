@@ -1877,14 +1877,15 @@ export function createExternalAgentMcpServer({
     if (typeof service.createTeam !== 'function') {
       return { ok: false, code: 'team-unavailable', error: 'Shared task teams are not available in this server build.' };
     }
-    const owner = normalizeConversationId(args.parentConversationId || args.conversationId || '')
-      || resolveVerifiedWakeOwner({
+    const owner = resolveVerifiedWakeOwner({
         dataDir,
         toolName: 'external_team_create',
+        prompt: args.title,
+        cwd: args.cwd,
         explicitId: args.parentConversationId || args.conversationId || '',
         env,
         now
-      }).conversationId;
+      }).conversationId || normalizeConversationId(args.parentConversationId || args.conversationId || '');
     const result = await service.createTeam({
       title: args.title,
       goal: args.goal,

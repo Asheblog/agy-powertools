@@ -177,7 +177,7 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
     assert.equal(claimsFile.claims[3].sessionId, 'ext_abc1');
 
     // Team board tools are recognized by the canonicalizer, matched by the hook
-    // matcher, and allowed without recording an owner claim.
+    // matcher. Create captures the owner; status is read-only by default.
     assert.equal(canonicalToolName('external_team_create'), 'external_team_create');
     assert.equal(canonicalToolName('external_team_status'), 'external_team_status');
     assert.equal(canonicalToolName('mcp__agy-powertools_external__external_team_create'), 'external_team_create');
@@ -203,7 +203,10 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
     ]) {
       assertAllow(payload);
     }
-    assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).claims.length, claimsBeforeTeam);
+    assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).claims.length, claimsBeforeTeam + 1);
+    assert.equal(resolveVerifiedWakeOwner({
+      dataDir, toolName: 'external_team_create', prompt: 'Team', cwd: '/workspace/app', env: {}
+    }).conversationId, 'conv-team-a');
 
     // 5. Claims consume cleanly via resolveVerifiedWakeOwner
     const consumed1 = resolveVerifiedWakeOwner({
