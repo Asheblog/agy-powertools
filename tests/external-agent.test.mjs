@@ -3876,6 +3876,55 @@ test('runWorker and Direct-API ask retry transient proxied TLS handshake timeout
   assert.match(permanentRes.error, /invalid schema/);
 });
 
+test('Direct-API ask stops immediately when Retry-After exceeds the remaining budget', async t => {
+  const askTmp = makeTempDir('agy-ext-ask-budget-');
+  t.after(askTmp.clean);
+  const timeouts = [];
+  const service = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    now: () => 1000,
+    completeAgentTurnFn: async ({ timeoutMs }) => {
+      timeouts.push(timeoutMs);
+      return { ok: false, code: 'http-error', status: 502, error: 'HTTP 502', retryAfterMs: 1000 };
+    }
+  });
+  // Compare promise settlement with the next event-loop turn, without depending on elapsed wall time.
+  const result = await Promise.race([
+    service.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello', timeoutMs: 80, ignoreDisabled: true }),
+    new Promise(resolve => setImmediate(() => resolve(null)))
+  ]);
+  assert.equal(result?.code, 'http-error');
+  assert.deepEqual(timeouts, [80]);
+});
+
+test('Direct-API ask and workers extend retries only for connection failures before sending the request', async t => {
+  const failureCases = [
+    [{ code: 'request-failed', transportCode: 'ECONNRESET', beforeRequest: true, error: 'Connection reset' }, 6],
+    [{ code: 'request-failed', transportCode: 'ECONNRESET', error: 'Response terminated' }, 3],
+    [{ code: 'http-error', status: 502, error: 'HTTP 502' }, 3]
+  ];
+  for (const [failure, expectedCalls] of failureCases) {
+    let calls = 0;
+    const completeAgentTurnFn = async () => {
+      calls += 1;
+      return { ok: false, ...failure, retryAfterMs: 0 };
+    };
+    const askTmp = makeTempDir('agy-ext-ask-retry-cap-');
+    t.after(askTmp.clean);
+    const service = createExternalAgentService({ dataDir: askTmp.dir, providerStore: makeDirectProviderStore(), completeAgentTurnFn });
+    const ask = await service.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello', ignoreDisabled: true });
+    assert.equal(ask.ok, false);
+    assert.equal(calls, expectedCalls, `ask: ${failure.error}`);
+
+    calls = 0;
+    const { service: workerService, cwd } = makeDirectWorkerFixture(t, { completeAgentTurnFn });
+    const worker = await workerService.runWorker({ prompt: 'Hello', cwd });
+    assert.equal(worker.ok, false);
+    assert.equal(calls, expectedCalls, `worker: ${failure.error}`);
+  }
+});
+
 test('Issue #228: Direct-API subagents honor externalWorkerEffort across ask, runWorker, continueWorker, listWorkers, and persist reasoningEffort cleanly', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-ext-worker-effort-'));
   const cwd = join(dir, 'ws');

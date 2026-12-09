@@ -1343,6 +1343,7 @@ test('proxied TLS handshake timeout raises ETIMEDOUT and evicts the stale cached
       () => httpsRequestThroughProxy(targetUrl, proxyUrl, { tlsOptions, timeoutMs: 5000, connectTimeoutMs: 150 }),
       err => {
         assert.equal(err.code, 'ETIMEDOUT');
+        assert.equal(err.beforeRequest, true);
         assert.match(err.message, /TLS 握手超时/);
         return true;
       }
