@@ -3264,6 +3264,28 @@ test('Direct-API Gemini worker preserves thoughtSignature (including pendingThou
   }
 });
 
+function makeDirectProviderStore() {
+  const provider = {
+    id: 'prov_fix',
+    name: 'FixtureRelay',
+    protocol: 'openai',
+    baseUrl: 'https://relay.example/v1',
+    apiKey: 'sk-fix',
+    models: ['gpt-6.2-sol']
+  };
+  const store = {
+    list: () => [provider],
+    get: id => (id === provider.id ? provider : null),
+    resolveModel: ref => {
+      const [pid, model] = String(ref || '').split('::');
+      if (pid !== provider.id) return { ok: false, code: 'provider-not-found', error: 'Not found' };
+      return { ok: true, provider, protocol: provider.protocol, baseUrl: provider.baseUrl, apiKey: provider.apiKey, model };
+    },
+    resolveModelAsync: async ref => store.resolveModel(ref)
+  };
+  return store;
+}
+
 function makeDirectWorkerFixture(t, {
   protocol = 'openai',
   model = 'gpt-6.2-sol',
@@ -3764,6 +3786,94 @@ test('Direct worker actually retries a terminated response with UND_ERR_SOCKET',
   assert.equal(calls, 2);
   assert.equal(result.ok, true, result.error);
   assert.equal(result.text, 'Recovered after socket interruption');
+});
+
+test('runWorker and Direct-API ask retry transient proxied TLS handshake timeouts and recover', async t => {
+  // 1. runWorker retries the localized proxy TLS handshake timeout surfaced with ETIMEDOUT
+  let workerCalls = 0;
+  const { service: workerService, cwd } = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => {
+      workerCalls += 1;
+      if (workerCalls === 1) {
+        return {
+          ok: false,
+          code: 'request-failed',
+          transportCode: 'ETIMEDOUT',
+          error: 'TLS 握手超时',
+          retryAfterMs: 0
+        };
+      }
+      return { ok: true, text: 'Recovered after proxied TLS handshake timeout' };
+    }
+  });
+  const runRes = await workerService.runWorker({ prompt: 'Survive a flaky proxy', cwd });
+  assert.equal(workerCalls, 2);
+  assert.equal(runRes.ok, true, runRes.error);
+  assert.equal(runRes.text, 'Recovered after proxied TLS handshake timeout');
+
+  // 2. ask() retries coded transient errors from the Direct-API turn and returns the retried answer
+  let askCalls = 0;
+  const askTmp = makeTempDir('agy-ext-ask-retry-');
+  t.after(askTmp.clean);
+  const askService = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    completeAgentTurnFn: async () => {
+      askCalls += 1;
+      if (askCalls === 1) {
+        const err = new Error('TLS 握手超时');
+        err.code = 'ETIMEDOUT';
+        err.retryAfterMs = 0;
+        throw err;
+      }
+      return {
+        ok: true,
+        thinking: '',
+        text: 'Ask recovered after TLS handshake timeout',
+        toolCalls: [],
+        serverToolCalls: [],
+        usage: { inputTokens: 30, outputTokens: 8, cachedInputTokens: 0 }
+      };
+    }
+  });
+  const askRes = await askService.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello', ignoreDisabled: true });
+  assert.equal(askCalls, 2);
+  assert.equal(askRes.ok, true, askRes.error);
+  assert.equal(askRes.text, 'Ask recovered after TLS handshake timeout');
+
+  // 3. ask() also retries a coded ok:false transport failure in the completeTextFn branch
+  let textCalls = 0;
+  const textService = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    completeTextFn: async () => {
+      textCalls += 1;
+      if (textCalls === 1) {
+        return { ok: false, code: 'request-failed', transportCode: 'ETIMEDOUT', error: '代理连接超时', retryAfterMs: 0 };
+      }
+      return { ok: true, text: 'Text branch recovered', thinking: '', usage: { inputTokens: 12, outputTokens: 4, cachedInputTokens: 0 } };
+    }
+  });
+  const textRes = await textService.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello again', ignoreDisabled: true });
+  assert.equal(textCalls, 2);
+  assert.equal(textRes.ok, true, textRes.error);
+  assert.equal(textRes.text, 'Text branch recovered');
+
+  // 4. Permanent ask() failures keep failing fast and preserve the coded transport metadata
+  let permanentCalls = 0;
+  const permanentService = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    completeAgentTurnFn: async () => {
+      permanentCalls += 1;
+      return { ok: false, code: 'http-error', status: 400, error: 'HTTP 400: invalid schema' };
+    }
+  });
+  const permanentRes = await permanentService.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Break me', ignoreDisabled: true });
+  assert.equal(permanentCalls, 1, 'Permanent HTTP 400 must fail fast with zero ask() retries');
+  assert.equal(permanentRes.ok, false);
+  assert.equal(permanentRes.code, 'http-error');
+  assert.match(permanentRes.error, /invalid schema/);
 });
 
 test('Issue #228: Direct-API subagents honor externalWorkerEffort across ask, runWorker, continueWorker, listWorkers, and persist reasoningEffort cleanly', async t => {
