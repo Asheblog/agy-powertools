@@ -18,16 +18,18 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
-import { completeText } from '../lib/ai-provider.mjs';
+import { buildAgentTurnRequest, completeText } from '../lib/ai-provider.mjs';
 import {
   computeLineDiffStats,
   computeTelemetrySnapshot,
   createExternalAgentService,
   DEFAULT_WORKER_TIMEOUT_MS,
+  detectImageMimeType,
   estimateModelContextWindow,
   executeWorkspaceTool,
   getWorkspaceToolDefinitions,
   globToRegExp,
+  MAX_IMAGE_READ_BYTES,
   MAX_WORKER_TIMEOUT_MS,
   parseExternalTarget,
   readActiveConversationContext,
@@ -50,6 +52,50 @@ function makeTempDir(prefix = 'agy-ext-test-') {
     dir,
     clean: () => rmSync(dir, { recursive: true, force: true })
   };
+}
+
+// Minimal real-format headers so magic-byte detection and dimension parsing both work.
+function makePngBuffer(width = 3, height = 2) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(25);
+  ihdr.writeUInt32BE(13, 0);
+  ihdr.write('IHDR', 4, 'latin1');
+  ihdr.writeUInt32BE(width, 8);
+  ihdr.writeUInt32BE(height, 12);
+  ihdr[16] = 8; ihdr[17] = 6;
+  return Buffer.concat([sig, ihdr, Buffer.alloc(16)]);
+}
+
+function makeGifBuffer(width = 7, height = 5) {
+  const head = Buffer.alloc(13);
+  head.write('GIF89a', 0, 'latin1');
+  head.writeUInt16LE(width, 6);
+  head.writeUInt16LE(height, 8);
+  return Buffer.concat([head, Buffer.alloc(16)]);
+}
+
+function makeJpegBuffer(width = 11, height = 9) {
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+  const sof = Buffer.alloc(19);
+  sof[0] = 0xff; sof[1] = 0xc0;
+  sof.writeUInt16BE(17, 2);
+  sof[4] = 8;
+  sof.writeUInt16BE(height, 5);
+  sof.writeUInt16BE(width, 7);
+  sof[9] = 3;
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, sof, Buffer.from([0xff, 0xd9])]);
+}
+
+function makeWebpBuffer(width = 13, height = 6) {
+  const head = Buffer.alloc(30);
+  head.write('RIFF', 0, 'latin1');
+  head.writeUInt32LE(22, 4);
+  head.write('WEBP', 8, 'latin1');
+  head.write('VP8X', 12, 'latin1');
+  head.writeUInt32LE(10, 16);
+  head.writeUIntLE(width - 1, 24, 3);
+  head.writeUIntLE(height - 1, 27, 3);
+  return Buffer.concat([head, Buffer.alloc(8)]);
 }
 
 test('external API ask, worker, and resume use the proxy setting saved for each launch', async t => {
@@ -387,6 +433,182 @@ test('workspace reads, edits and overwrites reject oversized existing files befo
   }
   assert.equal(statSync(targetFile).size, maxBytes + 1);
   assert.equal(touchedFiles.size, 0);
+});
+
+test('read_file returns image attachments for PNG/JPEG/GIF/WebP, enforces the 5MB image cap, and still rejects non-image binaries', async t => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'agy-workspace-images-'));
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+
+  const cases = [
+    ['shot.png', makePngBuffer(3, 2), 'image/png', 3, 2],
+    ['photo.jpg', makeJpegBuffer(11, 9), 'image/jpeg', 11, 9],
+    ['anim.gif', makeGifBuffer(7, 5), 'image/gif', 7, 5],
+    ['logo.webp', makeWebpBuffer(13, 6), 'image/webp', 13, 6]
+  ];
+  for (const [file, buf, mimeType, width, height] of cases) {
+    writeFileSync(join(workspaceRoot, file), buf);
+    const res = await executeWorkspaceTool({ name: 'read_file', args: { path: file }, workspaceRoot, permission: 'read-only' });
+    assert.equal(res.ok, true, `${file}: ${res.error}`);
+    assert.equal(res.isImage, true);
+    assert.equal(res.mimeType, mimeType);
+    assert.equal(res.bytes, buf.length);
+    assert.equal(res.path, file);
+    assert.equal(res.width, width);
+    assert.equal(res.height, height);
+    assert.deepEqual(res._imageAttachment, {
+      mimeType,
+      data: buf.toString('base64'),
+      path: file,
+      bytes: buf.length
+    });
+    // No text content is returned for image reads.
+    assert.equal(Object.hasOwn(res, 'content'), false);
+  }
+
+  assert.equal(detectImageMimeType(makePngBuffer()), 'image/png');
+  assert.equal(detectImageMimeType(makeJpegBuffer()), 'image/jpeg');
+  assert.equal(detectImageMimeType(makeGifBuffer()), 'image/gif');
+  assert.equal(detectImageMimeType(makeWebpBuffer()), 'image/webp');
+  assert.equal(detectImageMimeType(Buffer.from('plain text file')), null);
+  assert.equal(detectImageMimeType(Buffer.alloc(0)), null);
+
+  // Oversized image reports the image-specific limit, not the generic text cap.
+  const bigImage = join(workspaceRoot, 'huge.png');
+  writeFileSync(bigImage, makePngBuffer(3, 2));
+  truncateSync(bigImage, MAX_IMAGE_READ_BYTES + 1);
+  const tooLarge = await executeWorkspaceTool({ name: 'read_file', args: { path: 'huge.png' }, workspaceRoot, permission: 'read-only' });
+  assert.equal(tooLarge.ok, false);
+  assert.equal(tooLarge.code, 'file-too-large');
+  assert.equal(tooLarge.error, 'Image file exceeds the 5MB read_file image limit');
+  assert.equal(tooLarge.sizeBytes, MAX_IMAGE_READ_BYTES + 1);
+  assert.equal(tooLarge.maxBytes, MAX_IMAGE_READ_BYTES);
+
+  // Non-image binaries keep the plain text rejection.
+  writeFileSync(join(workspaceRoot, 'payload.exe'), Buffer.from([0x4d, 0x5a, 0x00, 0x01, 0x02, 0x03, 0x00, 0x00]));
+  writeFileSync(join(workspaceRoot, 'archive.zip'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x08, 0x00]));
+  writeFileSync(join(workspaceRoot, 'blob.bin'), Buffer.concat([Buffer.from('header'), Buffer.alloc(64)]));
+  for (const file of ['payload.exe', 'archive.zip', 'blob.bin']) {
+    const res = await executeWorkspaceTool({ name: 'read_file', args: { path: file }, workspaceRoot, permission: 'read-only' });
+    assert.equal(res.ok, false, `${file} must be rejected as binary`);
+    assert.equal(res.error, 'Binary file cannot be read as text');
+    assert.equal(Object.hasOwn(res, '_imageAttachment'), false);
+  }
+
+  // read_file's advertised description tells the model images are supported.
+  const readFileDef = getWorkspaceToolDefinitions('read-only').find(tool => tool.name === 'read_file');
+  assert.match(readFileDef.description, /PNG, JPEG, WebP, GIF up to 5MB/);
+  assert.match(readFileDef.description, /1-indexed lines/);
+});
+
+test('runDirectWorker forwards read_file images to the next model turn while persisted session JSON and previews stay base64-free', async () => {
+  const tmp = makeTempDir('agy-direct-worker-image-');
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const ws = join(tmp.dir, 'ws');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    const pngBuf = makePngBuffer(4, 3);
+    writeFileSync(join(ws, 'shot.png'), pngBuf);
+    writeFileSync(join(ws, 'notes.txt'), 'plain notes\n', 'utf8');
+    const pngBase64 = pngBuf.toString('base64');
+
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+      enabled: true,
+      externalSubagents: true,
+      externalWorkerTarget: 'prov_img::gpt-6.2-astra',
+      externalPermission: 'read-only'
+    }), 'utf8');
+
+    const providerStore = {
+      list: () => [{ id: 'prov_img', name: 'IMG', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-img', models: ['gpt-6.2-astra'] }],
+      get: () => ({ id: 'prov_img', name: 'IMG', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-img', models: ['gpt-6.2-astra'] }),
+      resolveModel: ref => {
+        const [pid, model] = ref.split('::');
+        if (pid !== 'prov_img') return { ok: false, code: 'provider-not-found', error: 'Not found' };
+        return {
+          ok: true,
+          provider: { id: 'prov_img', name: 'IMG', protocol: 'openai' },
+          protocol: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-img',
+          model
+        };
+      },
+      resolveModelAsync: async ref => providerStore.resolveModel(ref)
+    };
+
+    let turnCallCount = 0;
+    const seenToolMessages = [];
+    const service = createExternalAgentService({
+      dataDir,
+      providerStore,
+      completeAgentTurnFn: async callOpts => {
+        turnCallCount += 1;
+        if (turnCallCount === 1) {
+          return {
+            ok: true,
+            thinking: '',
+            text: 'Reading the screenshot.',
+            toolCalls: [{ id: 'tc_img', name: 'read_file', arguments: { path: 'shot.png' } }],
+            usage: { inputTokens: 1200, outputTokens: 30, cachedInputTokens: 0 }
+          };
+        }
+        seenToolMessages.push(...callOpts.messages.filter(m => m.role === 'tool'));
+        return {
+          ok: true,
+          thinking: '',
+          text: 'Screenshot shows a 4x3 canvas.',
+          toolCalls: [],
+          usage: { inputTokens: 2400, outputTokens: 40, cachedInputTokens: 0 }
+        };
+      }
+    });
+
+    const runRes = await service.runWorker({ prompt: 'Inspect shot.png', cwd: ws, maxSteps: 2 });
+    assert.equal(runRes.ok, true, runRes.error);
+
+    // 1. The in-memory tool message carries exactly one multimodal attachment.
+    assert.equal(seenToolMessages.length, 1);
+    const toolMsg = seenToolMessages[0];
+    assert.equal(toolMsg.name, 'read_file');
+    assert.deepEqual(toolMsg.images, [{ mimeType: 'image/png', data: pngBase64, path: 'shot.png', bytes: pngBuf.length }]);
+    // 2. The tool content text never embeds the base64 payload.
+    assert.doesNotMatch(toolMsg.content, new RegExp(pngBase64.slice(0, 24)));
+    const parsedContent = JSON.parse(toolMsg.content);
+    assert.equal(parsedContent.ok, true);
+    assert.equal(parsedContent.isImage, true);
+    assert.equal(parsedContent.mimeType, 'image/png');
+    assert.equal(parsedContent.bytes, pngBuf.length);
+    assert.equal(Object.hasOwn(parsedContent, '_imageAttachment'), false);
+
+    // 3. Persisted session JSON and step previews contain NO raw base64.
+    const sessionPath = join(dataDir, 'external-workers', 'sessions', `${runRes.sessionId}.json`);
+    const rawSessionJson = readFileSync(sessionPath, 'utf8');
+    assert.doesNotMatch(rawSessionJson, new RegExp(pngBase64.slice(0, 24)));
+    assert.doesNotMatch(rawSessionJson, /_imageAttachment/);
+    const diskSession = JSON.parse(rawSessionJson);
+    const diskToolMsg = diskSession.messages.find(m => m.role === 'tool');
+    assert.equal(diskToolMsg.content.includes(pngBase64.slice(0, 24)), false);
+    assert.equal(JSON.parse(diskToolMsg.content).isImage, true);
+    if (Array.isArray(diskToolMsg.images)) {
+      for (const img of diskToolMsg.images) {
+        assert.equal(Object.hasOwn(img, 'data'), false);
+        assert.equal(img.mimeType, 'image/png');
+      }
+    }
+
+    const detail = service.getSessionDetail({ sessionId: runRes.sessionId });
+    assert.equal(detail.ok, true);
+    const imageStep = detail.session.turns[0].steps[0].toolCalls[0];
+    assert.equal(imageStep.name, 'read_file');
+    assert.match(imageStep.summary, /shot\.png \(image\/png 4x3/);
+    assert.doesNotMatch(JSON.stringify(imageStep), new RegExp(pngBase64.slice(0, 24)));
+    assert.doesNotMatch(imageStep.output, new RegExp(pngBase64.slice(0, 24)));
+    // No raw base64 anywhere in the whole normalized session detail.
+    assert.doesNotMatch(JSON.stringify(detail.session), new RegExp(pngBase64.slice(0, 24)));
+  } finally {
+    tmp.clean();
+  }
 });
 
 test('workspace search preserves regex matches, rejects oversized patterns, and handles cancellation and deadlines', async t => {
