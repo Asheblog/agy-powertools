@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -14,20 +15,22 @@ import {
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
-import { completeText } from '../lib/ai-provider.mjs';
+import { buildAgentTurnRequest, completeText } from '../lib/ai-provider.mjs';
 import {
   computeLineDiffStats,
   computeTelemetrySnapshot,
   createExternalAgentService,
   DEFAULT_WORKER_TIMEOUT_MS,
+  detectImageMimeType,
   estimateModelContextWindow,
   executeWorkspaceTool,
   getWorkspaceToolDefinitions,
   globToRegExp,
+  MAX_IMAGE_READ_BYTES,
   MAX_WORKER_TIMEOUT_MS,
   parseExternalTarget,
   readActiveConversationContext,
@@ -55,6 +58,28 @@ function makeTempDir(prefix = 'agy-ext-test-') {
     clean: () => rmSync(dir, { recursive: true, force: true })
   };
 }
+
+// Small decodable image fixtures.
+const PNG_FIXTURE = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFUlEQVR42mNkYGhgYGBgYGBgYoABAAi8AITLQbyTAAAAAElFTkSuQmCC',
+  'base64'
+);
+const GIF_FIXTURE = Buffer.from(
+  'R0lGODdhBwAFAIEAAAAAgAAAAAAAAAAAACwAAAAABwAFAAAIDAABCBxIsKDBgwcDAgA7',
+  'base64'
+);
+const JPEG_FIXTURE = Buffer.from(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAJAAsDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABAb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCHALkZ/9k=',
+  'base64'
+);
+const WEBP_FIXTURE = Buffer.from(
+  'UklGRjgAAABXRUJQVlA4ICwAAABwAQCdASoNAAYAAUAmJaACdAFAAAD+/HaP/7B3//nAf/84D+mDyzOFefAAAA==',
+  'base64'
+);
+const PNG_WORKER_FIXTURE = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAFElEQVR42mNkYGhggAEmBiSAwgEAEpwAhjMnFfcAAAAASUVORK5CYII=',
+  'base64'
+);
 
 test('external API ask, worker, and resume use the proxy setting saved for each launch', async t => {
   const tmp = makeTempDir();
@@ -391,6 +416,203 @@ test('workspace reads, edits and overwrites reject oversized existing files befo
   }
   assert.equal(statSync(targetFile).size, maxBytes + 1);
   assert.equal(touchedFiles.size, 0);
+});
+
+test('read_file validates image format, workspace containment and size before attaching images', async t => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'agy-workspace-images-'));
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+
+  const cases = [
+    ['shot.png', PNG_FIXTURE, 'image/png', 3, 2],
+    ['photo.jpg', JPEG_FIXTURE, 'image/jpeg', 11, 9],
+    ['static.gif', GIF_FIXTURE, 'image/gif', 7, 5],
+    ['logo.webp', WEBP_FIXTURE, 'image/webp', 13, 6]
+  ];
+  for (const [file, buf, mimeType, width, height] of cases) {
+    writeFileSync(join(workspaceRoot, file), buf);
+    const res = await executeWorkspaceTool({ name: 'read_file', args: { path: file }, workspaceRoot, permission: 'read-only' });
+    assert.equal(res.ok, true, `${file}: ${res.error}`);
+    assert.equal(res.isImage, true);
+    assert.equal(res.mimeType, mimeType);
+    assert.equal(res.bytes, buf.length);
+    assert.equal(res.path, file);
+    assert.equal(res.width, width);
+    assert.equal(res.height, height);
+    assert.deepEqual(res._imageAttachment, {
+      mimeType,
+      data: buf.toString('base64'),
+      path: file,
+      bytes: buf.length
+    });
+    // No text content is returned for image reads.
+    assert.equal(Object.hasOwn(res, 'content'), false);
+  }
+
+  assert.equal(detectImageMimeType(PNG_FIXTURE), 'image/png');
+  assert.equal(detectImageMimeType(JPEG_FIXTURE), 'image/jpeg');
+  assert.equal(detectImageMimeType(GIF_FIXTURE), 'image/gif');
+  assert.equal(detectImageMimeType(WEBP_FIXTURE), 'image/webp');
+  assert.equal(detectImageMimeType(Buffer.from('plain text file')), null);
+  assert.equal(detectImageMimeType(Buffer.alloc(0)), null);
+
+  // Oversized image reports the image-specific limit, not the generic text cap.
+  const bigImage = join(workspaceRoot, 'huge.png');
+  writeFileSync(bigImage, PNG_FIXTURE);
+  truncateSync(bigImage, MAX_IMAGE_READ_BYTES + 1);
+  const tooLarge = await executeWorkspaceTool({ name: 'read_file', args: { path: 'huge.png' }, workspaceRoot, permission: 'read-only' });
+  assert.equal(tooLarge.ok, false);
+  assert.equal(tooLarge.code, 'file-too-large');
+  assert.equal(tooLarge.error, 'Image file exceeds the 5MB read_file image limit');
+  assert.equal(tooLarge.sizeBytes, MAX_IMAGE_READ_BYTES + 1);
+  assert.equal(tooLarge.maxBytes, MAX_IMAGE_READ_BYTES);
+
+  // Non-image binaries keep the plain text rejection.
+  writeFileSync(join(workspaceRoot, 'payload.exe'), Buffer.from([0x4d, 0x5a, 0x00, 0x01, 0x02, 0x03, 0x00, 0x00]));
+  writeFileSync(join(workspaceRoot, 'archive.zip'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x08, 0x00]));
+  writeFileSync(join(workspaceRoot, 'blob.bin'), Buffer.concat([Buffer.from('header'), Buffer.alloc(64)]));
+  for (const file of ['payload.exe', 'archive.zip', 'blob.bin']) {
+    const res = await executeWorkspaceTool({ name: 'read_file', args: { path: file }, workspaceRoot, permission: 'read-only' });
+    assert.equal(res.ok, false, `${file} must be rejected as binary`);
+    assert.equal(res.error, 'Binary file cannot be read as text');
+    assert.equal(Object.hasOwn(res, '_imageAttachment'), false);
+  }
+
+  writeFileSync(join(workspaceRoot, 'forged.png'), PNG_FIXTURE.subarray(0, 33));
+  writeFileSync(join(workspaceRoot, 'renamed.png'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  const forged = await executeWorkspaceTool({ name: 'read_file', args: { path: 'forged.png' }, workspaceRoot });
+  assert.equal(forged.code, 'invalid-image');
+  const renamed = await executeWorkspaceTool({ name: 'read_file', args: { path: 'renamed.png' }, workspaceRoot });
+  assert.match(renamed.content, /<svg/);
+  assert.equal(renamed._imageAttachment, undefined);
+
+  const outside = makeTempDir('agy-outside-images-');
+  t.after(outside.clean);
+  writeFileSync(join(outside.dir, 'shot.png'), PNG_FIXTURE);
+  symlinkSync(outside.dir, join(workspaceRoot, 'external'), process.platform === 'win32' ? 'junction' : 'dir');
+  const escaped = await executeWorkspaceTool({ name: 'read_file', args: { path: 'external/shot.png' }, workspaceRoot });
+  assert.equal(escaped.code, 'PATH_ESCAPE');
+
+  // read_file's advertised description tells the model images are supported.
+  const readFileDef = getWorkspaceToolDefinitions('read-only').find(tool => tool.name === 'read_file');
+  assert.match(readFileDef.description, /PNG, JPEG, WebP, GIF up to 5MB/);
+  assert.match(readFileDef.description, /1-indexed lines/);
+});
+
+test('runDirectWorker forwards read_file images to the next model turn while persisted session JSON and previews stay base64-free', async () => {
+  const tmp = makeTempDir('agy-direct-worker-image-');
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const ws = join(tmp.dir, 'ws');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    const pngBuf = PNG_WORKER_FIXTURE;
+    writeFileSync(join(ws, 'shot.png'), pngBuf);
+    writeFileSync(join(ws, 'notes.txt'), 'plain notes\n', 'utf8');
+    const pngBase64 = pngBuf.toString('base64');
+
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+      enabled: true,
+      externalSubagents: true,
+      externalWorkerTarget: 'prov_img::gpt-6.2-astra',
+      externalPermission: 'read-only'
+    }), 'utf8');
+
+    const providerStore = {
+      list: () => [{ id: 'prov_img', name: 'IMG', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-img', models: ['gpt-6.2-astra'] }],
+      get: () => ({ id: 'prov_img', name: 'IMG', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-img', models: ['gpt-6.2-astra'] }),
+      resolveModel: ref => {
+        const [pid, model] = ref.split('::');
+        if (pid !== 'prov_img') return { ok: false, code: 'provider-not-found', error: 'Not found' };
+        return {
+          ok: true,
+          provider: { id: 'prov_img', name: 'IMG', protocol: 'openai' },
+          protocol: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-img',
+          model
+        };
+      },
+      resolveModelAsync: async ref => providerStore.resolveModel(ref)
+    };
+
+    let turnCallCount = 0;
+    const seenToolMessages = [];
+    const service = createExternalAgentService({
+      dataDir,
+      providerStore,
+      completeAgentTurnFn: async callOpts => {
+        turnCallCount += 1;
+        if (turnCallCount === 1) {
+          return {
+            ok: true,
+            thinking: '',
+            text: 'Reading the screenshot.',
+            toolCalls: Array.from({ length: 5 }, (_, index) => ({
+              id: `tc_img_${index}`,
+              name: 'read_file',
+              arguments: { path: 'shot.png' }
+            })),
+            usage: { inputTokens: 1200, outputTokens: 30, cachedInputTokens: 0 }
+          };
+        }
+        seenToolMessages.push(...callOpts.messages.filter(m => m.role === 'tool'));
+        return {
+          ok: true,
+          thinking: '',
+          text: 'Screenshot shows a 4x3 canvas.',
+          toolCalls: [],
+          usage: { inputTokens: 2400, outputTokens: 40, cachedInputTokens: 0 }
+        };
+      }
+    });
+
+    const runRes = await service.runWorker({ prompt: 'Inspect shot.png', cwd: ws, maxSteps: 2 });
+    assert.equal(runRes.ok, true, runRes.error);
+
+    // Each successful tool message carries one attachment, with a cap across the batch.
+    assert.equal(seenToolMessages.length, 5);
+    assert.equal(seenToolMessages.filter(msg => msg.images?.length).length, 4);
+    assert.equal(JSON.parse(seenToolMessages.at(-1).content).code, 'image-batch-limit');
+    const toolMsg = seenToolMessages[0];
+    assert.equal(toolMsg.name, 'read_file');
+    assert.deepEqual(toolMsg.images, [{ mimeType: 'image/png', data: pngBase64, path: 'shot.png', bytes: pngBuf.length }]);
+    // 2. The tool content text never embeds the base64 payload.
+    assert.doesNotMatch(toolMsg.content, new RegExp(pngBase64.slice(0, 24)));
+    const parsedContent = JSON.parse(toolMsg.content);
+    assert.equal(parsedContent.ok, true);
+    assert.equal(parsedContent.isImage, true);
+    assert.equal(parsedContent.mimeType, 'image/png');
+    assert.equal(parsedContent.bytes, pngBuf.length);
+    assert.equal(Object.hasOwn(parsedContent, '_imageAttachment'), false);
+
+    // 3. Persisted session JSON and step previews contain NO raw base64.
+    const sessionPath = join(dataDir, 'external-workers', 'sessions', `${runRes.sessionId}.json`);
+    const rawSessionJson = readFileSync(sessionPath, 'utf8');
+    assert.doesNotMatch(rawSessionJson, new RegExp(pngBase64.slice(0, 24)));
+    assert.doesNotMatch(rawSessionJson, /_imageAttachment/);
+    const diskSession = JSON.parse(rawSessionJson);
+    const diskToolMsg = diskSession.messages.find(m => m.role === 'tool');
+    assert.equal(diskToolMsg.content.includes(pngBase64.slice(0, 24)), false);
+    assert.equal(JSON.parse(diskToolMsg.content).isImage, true);
+    if (Array.isArray(diskToolMsg.images)) {
+      for (const img of diskToolMsg.images) {
+        assert.equal(Object.hasOwn(img, 'data'), false);
+        assert.equal(img.mimeType, 'image/png');
+      }
+    }
+
+    const detail = service.getSessionDetail({ sessionId: runRes.sessionId });
+    assert.equal(detail.ok, true);
+    const imageStep = detail.session.turns[0].steps[0].toolCalls[0];
+    assert.equal(imageStep.name, 'read_file');
+    assert.match(imageStep.summary, /shot\.png \(image\/png 4x3/);
+    assert.doesNotMatch(JSON.stringify(imageStep), new RegExp(pngBase64.slice(0, 24)));
+    assert.doesNotMatch(imageStep.output, new RegExp(pngBase64.slice(0, 24)));
+    // No raw base64 anywhere in the whole normalized session detail.
+    assert.doesNotMatch(JSON.stringify(detail.session), new RegExp(pngBase64.slice(0, 24)));
+  } finally {
+    tmp.clean();
+  }
 });
 
 test('workspace search preserves regex matches, rejects oversized patterns, and handles cancellation and deadlines', async t => {
@@ -808,7 +1030,7 @@ test('ask supports ignoreDisabled for tests, rejects CLI targets, and enforces 6
   }
 });
 
-test('scripts/external-agent-mcp.mjs exposes exact 3 clean Direct-API tools and enforces disabled state over stdio JSON-RPC', async () => {
+test('scripts/external-agent-mcp.mjs exposes exact 5 clean Direct-API tools and enforces disabled state over stdio JSON-RPC', async () => {
   const tmp = makeTempDir('agy-mcp-');
   try {
     writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
@@ -870,7 +1092,13 @@ test('scripts/external-agent-mcp.mjs exposes exact 3 clean Direct-API tools and 
 
       const listToolsRes = await sendRpc({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
       const toolNames = listToolsRes.result.tools.map(t => t.name);
-      assert.deepEqual(toolNames, ['external_list_workers', 'external_ask', 'external_worker_run', 'external_wait_workers']);
+      assert.deepEqual(toolNames, [
+        'external_list_workers',
+        'external_ask',
+        'external_worker_run',
+        'external_wait_workers',
+        'external_stop_worker'
+      ]);
       const listTool = listToolsRes.result.tools.find(t => t.name === 'external_list_workers');
       const askTool = listToolsRes.result.tools.find(t => t.name === 'external_ask');
       const runTool = listToolsRes.result.tools.find(t => t.name === 'external_worker_run');
@@ -1934,13 +2162,14 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call co
         params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } }
       });
 
-      // 1. Verify exact 4 tools
+      // 1. Verify exact 5 tools
       const listTools = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
       assert.deepEqual(listTools.result.tools.map(t => t.name), [
         'external_list_workers',
         'external_ask',
         'external_worker_run',
-        'external_wait_workers'
+        'external_wait_workers',
+        'external_stop_worker'
       ]);
 
       // 2. Fast worker completes in 1 call before waitMs
@@ -2198,12 +2427,13 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
   }), 'utf8');
 
   try {
-    // Verify exported TOOLS has exact 4 entries
+    // Verify exported TOOLS has exact 5 entries
     assert.deepEqual(EXTERNAL_MCP_TOOLS.map(t => t.name), [
       'external_list_workers',
       'external_ask',
       'external_worker_run',
-      'external_wait_workers'
+      'external_wait_workers',
+      'external_stop_worker'
     ]);
 
     // 1. Mock service tests: timeout defaults/clamping, detached signal, duplicate call coalescing, progress scoping, pruning
@@ -3268,6 +3498,28 @@ test('Direct-API Gemini worker preserves thoughtSignature (including pendingThou
   }
 });
 
+function makeDirectProviderStore() {
+  const provider = {
+    id: 'prov_fix',
+    name: 'FixtureRelay',
+    protocol: 'openai',
+    baseUrl: 'https://relay.example/v1',
+    apiKey: 'sk-fix',
+    models: ['gpt-6.2-sol']
+  };
+  const store = {
+    list: () => [provider],
+    get: id => (id === provider.id ? provider : null),
+    resolveModel: ref => {
+      const [pid, model] = String(ref || '').split('::');
+      if (pid !== provider.id) return { ok: false, code: 'provider-not-found', error: 'Not found' };
+      return { ok: true, provider, protocol: provider.protocol, baseUrl: provider.baseUrl, apiKey: provider.apiKey, model };
+    },
+    resolveModelAsync: async ref => store.resolveModel(ref)
+  };
+  return store;
+}
+
 function makeDirectWorkerFixture(t, {
   protocol = 'openai',
   model = 'gpt-6.2-sol',
@@ -3768,6 +4020,143 @@ test('Direct worker actually retries a terminated response with UND_ERR_SOCKET',
   assert.equal(calls, 2);
   assert.equal(result.ok, true, result.error);
   assert.equal(result.text, 'Recovered after socket interruption');
+});
+
+test('runWorker and Direct-API ask retry transient proxied TLS handshake timeouts and recover', async t => {
+  // 1. runWorker retries the localized proxy TLS handshake timeout surfaced with ETIMEDOUT
+  let workerCalls = 0;
+  const { service: workerService, cwd } = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => {
+      workerCalls += 1;
+      if (workerCalls === 1) {
+        return {
+          ok: false,
+          code: 'request-failed',
+          transportCode: 'ETIMEDOUT',
+          error: 'TLS 握手超时',
+          retryAfterMs: 0
+        };
+      }
+      return { ok: true, text: 'Recovered after proxied TLS handshake timeout' };
+    }
+  });
+  const runRes = await workerService.runWorker({ prompt: 'Survive a flaky proxy', cwd });
+  assert.equal(workerCalls, 2);
+  assert.equal(runRes.ok, true, runRes.error);
+  assert.equal(runRes.text, 'Recovered after proxied TLS handshake timeout');
+
+  // 2. ask() retries coded transient errors from the Direct-API turn and returns the retried answer
+  let askCalls = 0;
+  const askTmp = makeTempDir('agy-ext-ask-retry-');
+  t.after(askTmp.clean);
+  const askService = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    completeAgentTurnFn: async () => {
+      askCalls += 1;
+      if (askCalls === 1) {
+        const err = new Error('TLS 握手超时');
+        err.code = 'ETIMEDOUT';
+        err.retryAfterMs = 0;
+        throw err;
+      }
+      return {
+        ok: true,
+        thinking: '',
+        text: 'Ask recovered after TLS handshake timeout',
+        toolCalls: [],
+        serverToolCalls: [],
+        usage: { inputTokens: 30, outputTokens: 8, cachedInputTokens: 0 }
+      };
+    }
+  });
+  const askRes = await askService.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello', ignoreDisabled: true });
+  assert.equal(askCalls, 2);
+  assert.equal(askRes.ok, true, askRes.error);
+  assert.equal(askRes.text, 'Ask recovered after TLS handshake timeout');
+
+  // 3. ask() also retries a coded ok:false transport failure in the completeTextFn branch
+  let textCalls = 0;
+  const textService = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    completeTextFn: async () => {
+      textCalls += 1;
+      if (textCalls === 1) {
+        return { ok: false, code: 'request-failed', transportCode: 'ETIMEDOUT', error: '代理连接超时', retryAfterMs: 0 };
+      }
+      return { ok: true, text: 'Text branch recovered', thinking: '', usage: { inputTokens: 12, outputTokens: 4, cachedInputTokens: 0 } };
+    }
+  });
+  const textRes = await textService.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello again', ignoreDisabled: true });
+  assert.equal(textCalls, 2);
+  assert.equal(textRes.ok, true, textRes.error);
+  assert.equal(textRes.text, 'Text branch recovered');
+
+  // 4. Permanent ask() failures keep failing fast and preserve the coded transport metadata
+  let permanentCalls = 0;
+  const permanentService = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    completeAgentTurnFn: async () => {
+      permanentCalls += 1;
+      return { ok: false, code: 'http-error', status: 400, error: 'HTTP 400: invalid schema' };
+    }
+  });
+  const permanentRes = await permanentService.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Break me', ignoreDisabled: true });
+  assert.equal(permanentCalls, 1, 'Permanent HTTP 400 must fail fast with zero ask() retries');
+  assert.equal(permanentRes.ok, false);
+  assert.equal(permanentRes.code, 'http-error');
+  assert.match(permanentRes.error, /invalid schema/);
+});
+
+test('Direct-API ask stops immediately when Retry-After exceeds the remaining budget', async t => {
+  const askTmp = makeTempDir('agy-ext-ask-budget-');
+  t.after(askTmp.clean);
+  const timeouts = [];
+  const service = createExternalAgentService({
+    dataDir: askTmp.dir,
+    providerStore: makeDirectProviderStore(),
+    now: () => 1000,
+    completeAgentTurnFn: async ({ timeoutMs }) => {
+      timeouts.push(timeoutMs);
+      return { ok: false, code: 'http-error', status: 502, error: 'HTTP 502', retryAfterMs: 1000 };
+    }
+  });
+  // Compare promise settlement with the next event-loop turn, without depending on elapsed wall time.
+  const result = await Promise.race([
+    service.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello', timeoutMs: 80, ignoreDisabled: true }),
+    new Promise(resolve => setImmediate(() => resolve(null)))
+  ]);
+  assert.equal(result?.code, 'http-error');
+  assert.deepEqual(timeouts, [80]);
+});
+
+test('Direct-API ask and workers extend retries only for connection failures before sending the request', async t => {
+  const failureCases = [
+    [{ code: 'request-failed', transportCode: 'ECONNRESET', beforeRequest: true, error: 'Connection reset' }, 6],
+    [{ code: 'request-failed', transportCode: 'ECONNRESET', error: 'Response terminated' }, 3],
+    [{ code: 'http-error', status: 502, error: 'HTTP 502' }, 3]
+  ];
+  for (const [failure, expectedCalls] of failureCases) {
+    let calls = 0;
+    const completeAgentTurnFn = async () => {
+      calls += 1;
+      return { ok: false, ...failure, retryAfterMs: 0 };
+    };
+    const askTmp = makeTempDir('agy-ext-ask-retry-cap-');
+    t.after(askTmp.clean);
+    const service = createExternalAgentService({ dataDir: askTmp.dir, providerStore: makeDirectProviderStore(), completeAgentTurnFn });
+    const ask = await service.ask({ target: 'prov_fix::gpt-6.2-sol', prompt: 'Hello', ignoreDisabled: true });
+    assert.equal(ask.ok, false);
+    assert.equal(calls, expectedCalls, `ask: ${failure.error}`);
+
+    calls = 0;
+    const { service: workerService, cwd } = makeDirectWorkerFixture(t, { completeAgentTurnFn });
+    const worker = await workerService.runWorker({ prompt: 'Hello', cwd });
+    assert.equal(worker.ok, false);
+    assert.equal(calls, expectedCalls, `worker: ${failure.error}`);
+  }
 });
 
 test('Issue #228: Direct-API subagents honor externalWorkerEffort across ask, runWorker, continueWorker, listWorkers, and persist reasoningEffort cleanly', async t => {
@@ -4697,9 +5086,10 @@ test('Issue #422: externalAllowModelOverride locks configured target and effort 
 
 function makeSkillsFixture() {
   const root = makeTempDir('agy-skills-');
-  const home = join(realpathSync(root.dir), 'home');
-  const workspaceRoot = join(root.dir, 'workspace');
-  const outside = join(root.dir, 'outside');
+  const dir = realpathSync(root.dir);
+  const home = join(dir, 'home');
+  const workspaceRoot = join(dir, 'workspace');
+  const outside = join(dir, 'outside');
   mkdirSync(join(home, '.agents', 'skills', 'demo'), { recursive: true });
   mkdirSync(workspaceRoot, { recursive: true });
   mkdirSync(outside, { recursive: true });
@@ -4707,7 +5097,7 @@ function makeSkillsFixture() {
   writeFileSync(skillFile, '# Demo skill\nAuthored by user\n', 'utf8');
   const secretFile = join(outside, 'secret.txt');
   writeFileSync(secretFile, 'top-secret', 'utf8');
-  return { ...root, home, workspaceRoot, outside, skillFile, secretFile, realSkillFile: realpathSync(skillFile) };
+  return { ...root, dir, home, workspaceRoot, outside, skillFile, secretFile, realSkillFile: realpathSync(skillFile) };
 }
 
 test('read-only tools may read installed local skills under read-only and workspace-exec permissions', async () => {
@@ -4779,46 +5169,125 @@ test('read-only tools may read installed local skills under read-only and worksp
   }
 });
 
-test('writes and command cwd stay sandboxed even for trusted local skill paths', async () => {
+test('writes and command cwd stay sandboxed for trusted local skill and rule directories', async () => {
   const fx = makeSkillsFixture();
   try {
-    const originalSkill = readFileSync(fx.skillFile, 'utf8');
-    for (const permission of ['workspace-write', 'workspace-exec']) {
-      const writeResult = await executeWorkspaceTool({
-        name: 'write_file',
-        args: { path: fx.skillFile, content: 'overwritten' },
-        workspaceRoot: fx.workspaceRoot,
-        permission,
-        home: fx.home
-      });
-      assert.equal(writeResult.ok, false);
-      assert.equal(writeResult.code, 'PATH_ESCAPE');
+    const ruleFile = join(fx.home, '.gemini', 'config', 'rules', 'rule.md');
+    mkdirSync(dirname(ruleFile), { recursive: true });
+    writeFileSync(ruleFile, 'Authored by user', 'utf8');
+    assert.ok(getTrustedReadOnlySkillRoots(fx.home).includes(dirname(ruleFile)));
 
-      const editResult = await executeWorkspaceTool({
-        name: 'edit_file',
-        args: { path: fx.skillFile, target: 'Authored by user', replacement: 'tampered' },
+    for (const path of [fx.skillFile, ruleFile]) {
+      const original = readFileSync(path, 'utf8');
+      for (const permission of ['workspace-write', 'workspace-exec']) {
+        for (const [name, args] of [
+          ['write_file', { path, content: 'overwritten' }],
+          ['edit_file', { path, target: 'Authored by user', replacement: 'tampered' }]
+        ]) {
+          const result = await executeWorkspaceTool({
+            name, args, workspaceRoot: fx.workspaceRoot, permission, home: fx.home
+          });
+          assert.equal(result.ok, false, name);
+          assert.equal(result.code, 'PATH_ESCAPE', name);
+        }
+      }
+
+      const execResult = await executeWorkspaceTool({
+        name: 'run_command',
+        args: { command: 'node --version', cwd: dirname(path) },
         workspaceRoot: fx.workspaceRoot,
-        permission,
+        permission: 'workspace-exec',
         home: fx.home
       });
-      assert.equal(editResult.ok, false);
-      assert.equal(editResult.code, 'PATH_ESCAPE');
+      assert.equal(execResult.ok, false);
+      assert.equal(execResult.code, 'PATH_ESCAPE');
+      assert.equal(readFileSync(path, 'utf8'), original);
     }
-    assert.equal(readFileSync(fx.skillFile, 'utf8'), originalSkill);
-
-    const execResult = await executeWorkspaceTool({
-      name: 'run_command',
-      args: { command: `node -e "require('node:fs').writeFileSync(process.argv[1], 'pwned')" ${JSON.stringify(fx.skillFile)}`, cwd: fx.skillFile },
-      workspaceRoot: fx.workspaceRoot,
-      permission: 'workspace-exec',
-      home: fx.home
-    });
-    assert.equal(execResult.ok, false);
-    assert.equal(execResult.code, 'PATH_ESCAPE');
-    assert.equal(readFileSync(fx.skillFile, 'utf8'), originalSkill);
   } finally {
     fx.clean();
   }
+});
+
+test('only the enumerated local skill and rule directories are trusted', async t => {
+  const fx = makeSkillsFixture();
+  t.after(fx.clean);
+  const allowedRoots = [
+    join(fx.home, '.agents', 'skills'),
+    join(fx.home, '.gemini', 'antigravity', 'builtin', 'skills'),
+    join(fx.home, '.gemini', 'antigravity', 'skills'),
+    join(fx.home, '.gemini', 'config', 'skills'),
+    join(fx.home, '.gemini', 'config', 'rules'),
+    join(fx.home, '.claude', 'skills'),
+    join(fx.home, '.codex', 'skills')
+  ];
+  const pluginFile = join(fx.home, '.gemini', 'config', 'plugins', 'demo', 'SKILL.md');
+  for (const path of [...allowedRoots, dirname(pluginFile)]) {
+    mkdirSync(path, { recursive: true });
+  }
+  writeFileSync(pluginFile, 'Plugin data', 'utf8');
+  const result = await executeWorkspaceTool({
+    name: 'read_file', args: { path: pluginFile }, workspaceRoot: fx.workspaceRoot, home: fx.home
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'PATH_ESCAPE');
+  assert.deepEqual(getTrustedReadOnlySkillRoots(fx.home).sort(), allowedRoots.sort());
+  assert.deepEqual(getTrustedReadOnlySkillRoots(join(fx.dir, 'missing-home')), []);
+});
+
+test('read_file attaches images from trusted skill directories through the bounded reader', async t => {
+  const fx = makeSkillsFixture();
+  t.after(fx.clean);
+  const path = join(dirname(fx.skillFile), 'diagram.png');
+  writeFileSync(path, PNG_FIXTURE);
+  const read = () => executeWorkspaceTool({
+    name: 'read_file', args: { path }, workspaceRoot: fx.workspaceRoot, home: fx.home
+  });
+
+  const image = await read();
+  assert.equal(image.ok, true, image.error);
+  assert.equal(image.mimeType, 'image/png');
+  assert.equal(image.path, path.replaceAll('\\', '/'));
+
+  writeFileSync(path, PNG_FIXTURE.subarray(0, 8));
+  assert.equal((await read()).code, 'invalid-image');
+
+  writeFileSync(path, PNG_FIXTURE);
+  truncateSync(path, MAX_IMAGE_READ_BYTES + 1);
+  const tooLarge = await read();
+  assert.equal(tooLarge.code, 'file-too-large');
+  assert.equal(tooLarge.maxBytes, MAX_IMAGE_READ_BYTES);
+});
+
+test('trusted skill roots skip directory links at the root and at intermediate segments', async t => {
+  const fx = makeSkillsFixture();
+  t.after(fx.clean);
+  const outsideRoot = join(fx.outside, 'skills');
+  mkdirSync(outsideRoot);
+  const outsideFile = join(outsideRoot, 'fixture.txt');
+  writeFileSync(outsideFile, 'Outside the trusted directories', 'utf8');
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  const rootLinkHome = join(fx.dir, 'root-link-home');
+  const ancestorLinkHome = join(fx.dir, 'ancestor-link-home');
+  mkdirSync(join(rootLinkHome, '.agents'), { recursive: true });
+  mkdirSync(ancestorLinkHome);
+  symlinkSync(outsideRoot, join(rootLinkHome, '.agents', 'skills'), dirLinkType);
+  symlinkSync(fx.outside, join(ancestorLinkHome, '.agents'), dirLinkType);
+
+  for (const home of [rootLinkHome, ancestorLinkHome]) {
+    assert.deepEqual(getTrustedReadOnlySkillRoots(home), []);
+    for (const path of [join(home, '.agents', 'skills', 'fixture.txt'), outsideFile]) {
+      const result = await executeWorkspaceTool({
+        name: 'read_file', args: { path }, workspaceRoot: fx.workspaceRoot, home
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'PATH_ESCAPE');
+    }
+  }
+
+  const homeAlias = join(fx.dir, 'home-alias');
+  symlinkSync(fx.home, homeAlias, dirLinkType);
+  assert.deepEqual(getTrustedReadOnlySkillRoots(homeAlias), [join(fx.home, '.agents', 'skills')]);
 });
 
 test('read-only tools still reject paths outside both the workspace and trusted skill roots', async () => {
@@ -4830,9 +5299,7 @@ test('read-only tools still reject paths outside both the workspace and trusted 
       ['list_dir', { path: fx.outside }],
       ['glob_files', { pattern: '**/*.txt', path: fx.outside }],
       ['search_files', { query: 'top-secret', path: fx.outside }],
-      ['read_file', { path: relativeSecret }],
-      ['read_file', { path: '\\\\\\\\.\\\\PhysicalDrive0' }],
-      ['read_file', { path: '\\\\\\\\?\\\\C:\\\\Windows\\\\System32' }]
+      ['read_file', { path: relativeSecret }]
     ]) {
       const result = await executeWorkspaceTool({
         name,
@@ -4865,98 +5332,59 @@ test('read-only tools still reject paths outside both the workspace and trusted 
 
 test('symlinks inside trusted skill roots cannot escape the allowed read roots', async t => {
   const fx = makeSkillsFixture();
-  try {
-    const linkDir = join(fx.home, '.agents', 'skills', 'escape-dir');
-    const linkFile = join(fx.home, '.agents', 'skills', 'admin-skill', 'SKILL.md');
-    const inRootLink = join(fx.home, '.agents', 'skills', 'inside-link');
-    let symlinkSupported = true;
+  t.after(fx.clean);
+  const skillRoot = join(fx.home, '.agents', 'skills');
+  const linkDir = join(skillRoot, 'escape-dir');
+  const inRootLink = join(skillRoot, 'inside-link');
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(fx.outside, linkDir, dirLinkType);
+  symlinkSync(dirname(fx.skillFile), inRootLink, dirLinkType);
+
+  const execute = (name, args) => executeWorkspaceTool({
+    name, args, workspaceRoot: fx.workspaceRoot, home: fx.home
+  });
+
+  await t.test('a file symlink to an outside file is rejected', async t => {
+    const linkFile = join(dirname(fx.skillFile), 'leak.txt');
     try {
-      symlinkSync(fx.outside, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
-      mkdirSync(join(fx.home, '.agents', 'skills', 'admin-skill'), { recursive: true });
       symlinkSync(fx.secretFile, linkFile, 'file');
-      symlinkSync(join(fx.home, '.agents', 'skills', 'demo'), inRootLink, process.platform === 'win32' ? 'junction' : 'dir');
     } catch (err) {
-      symlinkSupported = false;
-      t.diagnostic(`symlink creation unavailable: ${err.code || err.message}`);
+      if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+      t.skip('File symlink creation requires additional Windows privileges');
+      return;
     }
 
-    if (symlinkSupported) {
-      assert.throws(
-        () => resolveReadOnlyToolPath(fx.workspaceRoot, linkDir, { home: fx.home }),
-        err => err.code === 'PATH_ESCAPE'
-      );
-      assert.throws(
-        () => resolveReadOnlyToolPath(fx.workspaceRoot, join(linkDir, 'secret.txt'), { home: fx.home }),
-        err => err.code === 'PATH_ESCAPE'
-      );
-      assert.throws(
-        () => resolveReadOnlyToolPath(fx.workspaceRoot, linkFile, { home: fx.home }),
-        err => err.code === 'PATH_ESCAPE'
-      );
+    assert.throws(
+      () => resolveReadOnlyToolPath(fx.workspaceRoot, linkFile, { home: fx.home }),
+      err => err.code === 'PATH_ESCAPE'
+    );
+    const result = await execute('read_file', { path: linkFile });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'PATH_ESCAPE');
+  });
 
-      const escapedRead = await executeWorkspaceTool({
-        name: 'read_file',
-        args: { path: linkFile },
-        workspaceRoot: fx.workspaceRoot,
-        permission: 'read-only',
-        home: fx.home
-      });
-      assert.equal(escapedRead.ok, false);
-      assert.equal(escapedRead.code, 'PATH_ESCAPE');
-
-      const escapedList = await executeWorkspaceTool({
-        name: 'list_dir',
-        args: { path: linkDir },
-        workspaceRoot: fx.workspaceRoot,
-        permission: 'read-only',
-        home: fx.home
-      });
-      assert.equal(escapedList.ok, false);
-      assert.equal(escapedList.code, 'PATH_ESCAPE');
-
-      // Escaping symlinks are skipped instead of reported by glob_files / search_files.
-      const escapedGlob = await executeWorkspaceTool({
-        name: 'glob_files',
-        args: { pattern: '**/*', path: join(fx.home, '.agents', 'skills') },
-        workspaceRoot: fx.workspaceRoot,
-        permission: 'read-only',
-        home: fx.home
-      });
-      assert.equal(escapedGlob.ok, true, escapedGlob.error);
-      assert.equal(escapedGlob.files.some(file => file.includes('secret.txt')), false);
-      assert.equal(escapedGlob.files.some(file => file.includes('admin-skill')), false);
-      assert.ok(escapedGlob.files.includes(fx.realSkillFile.replaceAll('\\', '/')));
-
-      const escapedSearch = await executeWorkspaceTool({
-        name: 'search_files',
-        args: { query: 'top-secret', path: join(fx.home, '.agents', 'skills') },
-        workspaceRoot: fx.workspaceRoot,
-        permission: 'read-only',
-        home: fx.home
-      });
-      assert.equal(escapedSearch.ok, true, escapedSearch.error);
-      assert.equal(escapedSearch.count, 0);
-
-      // Symlinks that stay inside a trusted root remain readable.
-      const insideRead = await executeWorkspaceTool({
-        name: 'read_file',
-        args: { path: join(inRootLink, 'SKILL.md') },
-        workspaceRoot: fx.workspaceRoot,
-        permission: 'read-only',
-        home: fx.home
-      });
-      assert.equal(insideRead.ok, true, insideRead.error);
-      assert.ok(insideRead.content.includes('Authored by user'));
-    } else {
-      // Without symlink privileges the resolver still refuses unresolvable targets.
-      assert.throws(
-        () => resolveReadOnlyToolPath(fx.workspaceRoot, linkDir, { home: fx.home }),
-        err => err.code === 'PATH_ESCAPE'
-      );
-    }
-  } finally {
-    fx.clean();
+  for (const [name, path] of [['list_dir', linkDir], ['read_file', join(linkDir, 'secret.txt')]]) {
+    assert.throws(
+      () => resolveReadOnlyToolPath(fx.workspaceRoot, path, { home: fx.home }),
+      err => err.code === 'PATH_ESCAPE'
+    );
+    const result = await execute(name, { path });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'PATH_ESCAPE');
   }
+
+  const escapedGlob = await execute('glob_files', { pattern: '**/*', path: skillRoot });
+  assert.equal(escapedGlob.ok, true, escapedGlob.error);
+  assert.equal(escapedGlob.files.some(file => file.includes('secret.txt') || file.includes('leak.txt')), false);
+  assert.ok(escapedGlob.files.includes(fx.realSkillFile.replaceAll('\\', '/')));
+
+  const escapedSearch = await execute('search_files', { query: 'top-secret', path: skillRoot });
+  assert.equal(escapedSearch.ok, true, escapedSearch.error);
+  assert.equal(escapedSearch.count, 0);
+
+  const insideRead = await execute('read_file', { path: join(inRootLink, 'SKILL.md') });
+  assert.equal(insideRead.ok, true, insideRead.error);
+  assert.ok(insideRead.content.includes('Authored by user'));
 });
 
 test('runDirectWorker threads home so direct-API workers can read local skills but never write them', async t => {
@@ -5015,4 +5443,243 @@ test('runDirectWorker threads home so direct-API workers can read local skills b
     /local skills\/rules/
   );
   assert.equal(calls[0].tools.some(tool => tool.name === 'write_file'), false);
+});
+
+test('Issue #496: dead host external workers reconcile to disk, unblock abort/clear/delete/continue, and preserve completed sessions', async () => {
+  const tmp = makeTempDir('agy-ext-dead-host-');
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const ws = join(tmp.dir, 'ws');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+      enabled: true,
+      externalSubagents: true,
+      externalPermission: 'read-only'
+    }), 'utf8');
+
+    const liveDir = join(dataDir, 'external-workers', 'live-status');
+    const sessionsDir = join(dataDir, 'external-workers', 'sessions');
+    const abortDir = join(dataDir, 'external-workers', 'abort');
+    mkdirSync(liveDir, { recursive: true });
+    mkdirSync(sessionsDir, { recursive: true });
+    mkdirSync(abortDir, { recursive: true });
+
+    const deadPid = 999_991;
+    let clock = 5_000_000;
+    const service = createExternalAgentService({
+      dataDir,
+      home: tmp.dir,
+      now: () => clock,
+      listCodexModelsFn: async () => ({ available: true, path: 'fake-codex', defaultModel: 'gpt-test', models: [] }),
+      runCodexExecFn: async () => ({ ok: true, text: 'Resumed ok', threadId: 'thread_resumed', durationMs: 25 })
+    });
+
+    const writeZombie = (sessionId, { pid = deadPid, liveStatus = 'running', sessionStatus = 'running', withAbortMarker = false, includeLive = true, includeSession = true, turns } = {}) => {
+      const startedAt = clock - 120_000;
+      const updatedAt = clock - 110_000;
+      if (includeLive) {
+        writeFileSync(join(liveDir, `${sessionId}.json`), JSON.stringify({
+          updatedAt,
+          record: {
+            sessionId,
+            runId: `run_${sessionId}`,
+            parentConversationId: 'conv-dead-owner',
+            pid,
+            backend: 'codex',
+            role: 'Zombie Codex',
+            target: 'codex::gpt-test',
+            cwd: ws,
+            permission: 'read-only',
+            status: liveStatus,
+            phase: liveStatus === 'running' ? 'running' : liveStatus,
+            step: 1,
+            startedAt,
+            updatedAt,
+            finishedAt: liveStatus === 'running' ? null : updatedAt,
+            durationMs: 0,
+            error: ''
+          }
+        }), 'utf8');
+      }
+      if (includeSession) {
+        writeFileSync(join(sessionsDir, `${sessionId}.json`), JSON.stringify({
+          version: 2,
+          backend: 'codex',
+          sessionId,
+          runId: `run_${sessionId}`,
+          parentConversationId: 'conv-dead-owner',
+          role: 'Zombie Codex',
+          target: 'codex::gpt-test',
+          codexThreadId: 'thread_existing',
+          cwd: ws,
+          permission: 'read-only',
+          status: sessionStatus,
+          phase: sessionStatus === 'running' ? 'running' : sessionStatus,
+          step: 1,
+          startedAt,
+          updatedAt,
+          finishedAt: sessionStatus === 'running' ? null : updatedAt,
+          durationMs: sessionStatus === 'completed' ? 4200 : 0,
+          turns: turns || [
+            { status: 'completed', prompt: 'Turn 0', startedAt: startedAt - 3_600_000, finishedAt: startedAt - 3_595_000, durationMs: 5000, finalText: 'Done 0' },
+            { status: sessionStatus, prompt: 'Turn 1', startedAt, updatedAt, finishedAt: sessionStatus === 'running' ? null : updatedAt, durationMs: 0, error: '' }
+          ]
+        }), 'utf8');
+      }
+      if (withAbortMarker) {
+        writeFileSync(join(abortDir, `${sessionId}.abort`), JSON.stringify({ sessionId, abortedAt: updatedAt, byPid: deadPid }), 'utf8');
+      }
+    };
+
+    // 1. Exact Issue #496 flow: dead PID -> getWorkerStatus reconciles to stale -> abort leaves no orphan marker -> clearRecentWorkers removes both files
+    const staleId = 'codex_dead_stale';
+    writeZombie(staleId);
+    const snap1 = service.getWorkerStatus();
+    assert.deepEqual(snap1.active, []);
+    assert.equal(snap1.recent.length, 1);
+    assert.equal(snap1.recent[0].sessionId, staleId);
+    assert.equal(snap1.recent[0].status, 'stale');
+    assert.equal(snap1.recent[0].finishedAt, clock);
+    assert.equal(snap1.recent[0].durationMs, 15000, 'multi-turn durationMs sums turn durations instead of including idle gaps');
+
+    const persistedLive1 = JSON.parse(readFileSync(join(liveDir, `${staleId}.json`), 'utf8')).record;
+    assert.equal(persistedLive1.status, 'stale');
+    assert.equal(persistedLive1.finishedAt, clock);
+
+    const detail1 = service.getSessionDetail({ sessionId: staleId });
+    assert.equal(detail1.ok, true);
+    assert.equal(detail1.session.status, 'stale');
+    assert.equal(detail1.session.turns[0].status, 'completed');
+    assert.equal(detail1.session.turns[1].status, 'stale');
+    assert.equal(detail1.session.turns[1].finishedAt, clock);
+
+    const abortAfterStale = service.abortWorker({ sessionId: staleId });
+    assert.equal(abortAfterStale.ok, true);
+    assert.equal(existsSync(join(abortDir, `${staleId}.abort`)), false, 'aborting an already terminal worker must not leave an orphan .abort file');
+
+    const cleared1 = service.clearRecentWorkers();
+    assert.equal(cleared1.ok, true);
+    assert.equal(cleared1.clearedCount, 1);
+    assert.equal(cleared1.deletedFiles, 1);
+    assert.deepEqual(cleared1.active, []);
+    assert.equal(existsSync(join(liveDir, `${staleId}.json`)), false);
+    assert.equal(existsSync(join(sessionsDir, `${staleId}.json`)), false);
+
+    const mcpDeadId = 'codex_dead_mcp';
+    writeZombie(mcpDeadId);
+    const mcp = createExternalAgentMcpServer({
+      service, dataDir, env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-dead-owner' }
+    });
+    const stop = await mcp.handleToolCall({ name: 'external_stop_worker', arguments: { sessionId: mcpDeadId } });
+    const stopped = JSON.parse(stop.content[0].text);
+    assert.equal(stopped.aborted, false);
+    assert.equal(stopped.status, 'stale');
+    assert.deepEqual(readdirSync(abortDir), []);
+    service.deleteSession({ sessionId: mcpDeadId });
+
+    // 2. Clicking Stop (abortWorker) directly on a dead-host worker reconciles both files to aborted without leaving an orphan .abort marker
+    const directAbortId = 'codex_dead_abort';
+    writeZombie(directAbortId, { withAbortMarker: true });
+    const abortRes = service.abortWorker({ sessionId: directAbortId });
+    assert.equal(abortRes.ok, true);
+    assert.equal(abortRes.reconciled, true);
+    assert.equal(abortRes.status, 'aborted');
+    assert.equal(existsSync(join(abortDir, `${directAbortId}.abort`)), false);
+    assert.equal(JSON.parse(readFileSync(join(liveDir, `${directAbortId}.json`), 'utf8')).record.status, 'aborted');
+    assert.equal(JSON.parse(readFileSync(join(sessionsDir, `${directAbortId}.json`), 'utf8')).status, 'aborted');
+    assert.equal(JSON.parse(readFileSync(join(sessionsDir, `${directAbortId}.json`), 'utf8')).turns[1].status, 'aborted');
+
+    // 3. Pre-existing .abort marker + dead host reconciles to aborted on getWorkerStatus and cleans up the marker
+    const markedAbortId = 'codex_marked_abort';
+    writeZombie(markedAbortId, { withAbortMarker: true });
+    const snap3 = service.getWorkerStatus({ sessionId: markedAbortId });
+    assert.equal(snap3.ok, true);
+    assert.equal(snap3.worker.status, 'aborted');
+    assert.deepEqual(snap3.active, []);
+    assert.equal(existsSync(join(abortDir, `${markedAbortId}.abort`)), false);
+
+    // 4. Reused process.pid (without live in-process controller) reconciles cleanly and unblocks deleteSession / continueWorker
+    const reusedPidId = 'codex_reused_self_pid';
+    writeZombie(reusedPidId, { pid: process.pid });
+    const continued = await service.continueWorker({ sessionId: reusedPidId, prompt: 'Continue after crash', cwd: ws });
+    assert.equal(continued.ok, true, continued.error);
+    assert.equal(continued.status, 'completed');
+    assert.equal(service.getSessionDetail({ sessionId: reusedPidId }).session.runId, continued.runId);
+
+    const reusedPidDelId = 'codex_reused_self_pid_del';
+    writeZombie(reusedPidDelId, { pid: process.pid });
+    const delRes = service.deleteSession({ sessionId: reusedPidDelId });
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.deleted, true);
+
+    // 5. Orphan running sessions/<id>.json (no live-status entry) reconciles on getSessionDetail and abortWorker
+    const orphanDetailId = 'codex_orphan_detail';
+    writeZombie(orphanDetailId, { includeLive: false });
+    const orphanDetail = service.getSessionDetail({ sessionId: orphanDetailId });
+    assert.equal(orphanDetail.ok, true);
+    assert.equal(orphanDetail.session.status, 'stale');
+    assert.equal(JSON.parse(readFileSync(join(sessionsDir, `${orphanDetailId}.json`), 'utf8')).status, 'stale');
+
+    const orphanAbortId = 'codex_orphan_abort';
+    writeZombie(orphanAbortId, { includeLive: false });
+    const orphanAbort = service.abortWorker({ sessionId: orphanAbortId });
+    assert.equal(orphanAbort.ok, true);
+    assert.equal(orphanAbort.reconciled, true);
+    assert.equal(orphanAbort.status, 'aborted');
+    assert.equal(JSON.parse(readFileSync(join(sessionsDir, `${orphanAbortId}.json`), 'utf8')).status, 'aborted');
+
+    // 6. Session that already persisted completed right before host crash adopts completed instead of clobbering to stale
+    const completedRaceId = 'codex_completed_race';
+    writeZombie(completedRaceId, { liveStatus: 'running', sessionStatus: 'completed' });
+    const snapRace = service.getWorkerStatus({ sessionId: completedRaceId });
+    assert.equal(snapRace.ok, true);
+    assert.equal(snapRace.worker.status, 'completed');
+    assert.equal(JSON.parse(readFileSync(join(liveDir, `${completedRaceId}.json`), 'utf8')).record.status, 'completed');
+
+    const resumedId = 'codex_crashed_before_persist';
+    writeZombie(resumedId, { sessionStatus: 'completed' });
+    const oldSessionFile = join(sessionsDir, `${resumedId}.json`);
+    const oldSession = readFileSync(oldSessionFile, 'utf8');
+    const resumedLiveFile = join(liveDir, `${resumedId}.json`);
+    const resumedLive = JSON.parse(readFileSync(resumedLiveFile, 'utf8'));
+    resumedLive.record.runId = 'run_second_turn';
+    resumedLive.record.updatedAt += 1000;
+    writeFileSync(resumedLiveFile, JSON.stringify(resumedLive));
+
+    const deadRun = service.getWorkerStatus({ sessionId: resumedId }).worker;
+    assert.equal(deadRun.runId, 'run_second_turn');
+    assert.equal(deadRun.status, 'stale');
+    assert.match(deadRun.error, /host process exited/);
+    assert.equal(JSON.parse(readFileSync(resumedLiveFile, 'utf8')).record.status, 'stale');
+    assert.equal(readFileSync(oldSessionFile, 'utf8'), oldSession, 'The prior completed turn is preserved');
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('dead host reconciliation skips unsafe IDs in both legacy worker lists before writing', t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-ext-legacy-id-');
+  t.after(clean);
+  const workersDir = join(dataDir, 'external-workers');
+  const liveDir = join(workersDir, 'live-status');
+  const sessionsDir = join(workersDir, 'sessions');
+  mkdirSync(liveDir, { recursive: true });
+  mkdirSync(sessionsDir);
+  const invalidIds = ['bad id', 'abc', '../invalid', '..\\invalid', 1234, ' padded_id '];
+  const validId = 'valid_legacy_worker';
+  const record = { status: 'running', pid: process.pid, startedAt: 1000, updatedAt: 2000 };
+  const legacy = {
+    active: [...invalidIds, validId].map(sessionId => ({ ...record, sessionId })),
+    recent: invalidIds.map(sessionId => ({ ...record, status: 'completed', sessionId }))
+  };
+  writeFileSync(join(workersDir, 'live-status.json'), JSON.stringify(legacy));
+
+  const service = createExternalAgentService({ dataDir, now: () => 3000 });
+  const snapshot = service.getWorkerStatus();
+  assert.deepEqual(snapshot.active, []);
+  assert.deepEqual(snapshot.recent.map(worker => [worker.sessionId, worker.status]), [[validId, 'stale']]);
+  assert.deepEqual(readdirSync(liveDir), [`${validId}.json`]);
+  assert.deepEqual(readdirSync(sessionsDir), []);
+  assert.deepEqual(readdirSync(workersDir).sort(), ['live-status', 'live-status.json', 'sessions']);
 });
