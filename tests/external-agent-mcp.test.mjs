@@ -628,6 +628,23 @@ test('external_stop_worker acknowledges only the stopped member so single-worker
 
   const soloAfter = readBatch({ dataDir, batchId: soloBatchId });
   assert.equal(soloAfter.state, 'acked', 'Single-worker wake must be acknowledged, not dispatched');
+
+  // Antigravity stdio MCP calls omit _meta.toolCallId; unique PreToolUse claim by sessionId must still verify,
+  // while ambiguous claims from two conversations must be rejected.
+  recordOwnerClaim({ dataDir, toolName: 'external_stop_worker', sessionId: peerSid, conversationId: 'conv-stop-owner' });
+  recordOwnerClaim({ dataDir, toolName: 'external_stop_worker', sessionId: peerSid, conversationId: 'conv-stop-other' });
+  const ambiguousStop = await callTool('external_stop_worker', { sessionId: peerSid });
+  assert.equal(ambiguousStop.payload.code, 'worker-owner-unverified');
+  // Clear claims and record a single unambiguous Antigravity-style PreToolUse claim without _meta.toolCallId
+  const peerSid2 = 'ext_stop_peer_single';
+  live.set(peerSid2, { sessionId: peerSid2, runId: 'run_peer_2', parentConversationId: 'conv-stop-owner', status: 'running' });
+  pending.set(peerSid2, () => {});
+  recordOwnerClaim({ dataDir, toolName: 'external_stop_worker', sessionId: peerSid2, conversationId: 'conv-stop-owner' });
+  const directHookStop = await callTool('external_stop_worker', { sessionId: peerSid2 });
+  assert.equal(directHookStop.isError, false, directHookStop.payload.error);
+  assert.equal(directHookStop.payload.ok, true);
+  assert.equal(directHookStop.payload.aborted, true);
+  assert.equal(directHookStop.payload.status, 'aborted');
   const soloEval = evaluateBatchWakeup({
     dataDir,
     batchId: soloBatchId,
