@@ -142,6 +142,23 @@ test('keyring adapter propagates native secret-tool errors and uses a separate s
   assert(!JSON.stringify(calls).includes('password'));
 });
 
+test('WebDAV uploads and restores the portable Prompt Library toggle', async t => {
+  assert.deepEqual(portableSettings({ promptManager: false }, { strict: true }), { promptManager: false });
+  assert.equal(portableSettings(DEFAULT_SETTINGS).promptManager, true);
+  assert.throws(() => portableSettings({ promptManager: 'false' }, { strict: true }), { code: 'webdavSnapshot' });
+
+  const { service, settings, puts, preview } = fixture(t);
+  settings.set({ promptManager: false });
+  assert.deepEqual(await service.dispatch('upload'), { duplicate: false });
+  const [[file]] = puts;
+  settings.set({ promptManager: true });
+  const review = await preview(file);
+  assert.ok(review.modes.merge.diff.settings.includes('promptManager'));
+  const result = await service.dispatch('apply', { file, previewToken: review.previewToken, mode: 'merge' });
+  assert.equal(result.restored, true);
+  assert.equal(settings.get().promptManager, false);
+});
+
 test('portable allowlist rejects nested values and never exports WebDAV, proxy, paths or AI keys', () => {
   const raw = { ...DEFAULT_SETTINGS, webdavUrl: origin, customFont: '/local/fonts', proxyUrl: 'http://account:private@proxy:8000', syncDir: '/private/data', apiKey: 'sk-super-secret', nested: { password: 'secret' }, updateChannel: 'beta' };
   const portable = portableSettings(raw);
