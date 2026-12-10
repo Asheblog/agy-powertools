@@ -800,7 +800,7 @@ test('compaction summarizes with a lighter reasoning effort while the main turn 
   assert.ok(summaryEfforts.length > 0);
   assert.deepEqual([...new Set(summaryEfforts)], ['low']);
 
-  // Providers that only advertise heavier efforts keep the calibrated worker effort.
+  // When no low effort is advertised, use the lightest one the provider does advertise.
   const strictEfforts = [];
   const strict = fixture(t, { model: 'deepseek-v3', modelMeta: { reasoningEfforts: ['medium', 'high'] }, messages,
     fetcher: async (_url, init) => {
@@ -815,7 +815,49 @@ test('compaction summarizes with a lighter reasoning effort while the main turn 
   const strictResult = await strict.run({ contextWindow: 4000, maxSteps: 1, reasoningEffort: 'high' });
   assert.equal(strictResult.ok, true, strictResult.error);
   assert.ok(strictEfforts.length > 0);
-  assert.deepEqual([...new Set(strictEfforts)], ['high']);
+  assert.deepEqual([...new Set(strictEfforts)], ['medium']);
+});
+
+test('Anthropic compaction keeps its small output budget when the worker uses extended thinking', async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(28000)),
+    ...group([call('recent-1', 'r1')], 'recent'), ...group([call('recent-2', 'r2')], 'recent2')];
+  const requests = [];
+  const f = fixture(t, { protocol: 'anthropic', model: 'claude-sonnet-4', messages, fetcher: async (_url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    return Response.json(answer('anthropic'));
+  } });
+  const result = await f.run({ contextWindow: 8000, maxSteps: 1, reasoningEffort: 'high' });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(requests.at(-1).thinking.type, 'enabled');
+  const summaries = requests.slice(0, -1);
+  assert.ok(summaries.length > 0);
+  for (const body of summaries) {
+    assert.equal(body.thinking.type, 'disabled');
+    assert.ok(body.max_tokens <= 1024);
+  }
+});
+
+test('compaction uses a separate first-byte and idle timeout so a stalled attempt can be retried', async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(9000)),
+    ...group([call('recent-1', 'r1')], 'recent'), ...group([call('recent-2', 'r2')], 'recent2')];
+  const attempts = [];
+  const f = fixture(t, { messages,
+    summarizeFn: async ({ timeoutMs, firstByteTimeoutMs, idleTimeoutMs }) => {
+      attempts.push({ timeoutMs, firstByteTimeoutMs, idleTimeoutMs });
+      if (attempts.length === 1) return { ok: false, code: 'TIMEOUT', error: 'No response bytes', retryAfterMs: 0 };
+      return { text: 'Concise handoff.' };
+    },
+    fetcher: async () => Response.json(answer('openai'))
+  });
+  const result = await f.run({ contextWindow: 4000, maxSteps: 1, timeoutMs: 600000 });
+  assert.equal(result.ok, true, result.error);
+  assert.ok(attempts.length >= 2);
+  for (const { timeoutMs, firstByteTimeoutMs, idleTimeoutMs } of attempts) {
+    assert.ok(timeoutMs > 300000);
+    assert.equal(firstByteTimeoutMs, 300000);
+    assert.equal(idleTimeoutMs, 180000);
+  }
 });
 
 test('non-estimate window falls back on proactive compaction failure only until the input budget is reached', async () => {
