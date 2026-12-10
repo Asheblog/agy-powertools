@@ -35,6 +35,8 @@ import {
   supersedeAutoSingleBatches,
   suppressBatchesForShutdown
 } from '../lib/external-wakeup.mjs';
+import { atomicWriteFile } from '../lib/atomic-fs.mjs';
+import { redactSensitiveText } from '../lib/sensitive-text.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(__dirname, '..');
@@ -62,6 +64,44 @@ function resolveDataDir() {
   const fromEnv = (process.env.PLUGIN_DATA || process.env.AGY_POWERTOOLS_DATA_DIR || '').trim();
   if (fromEnv) return fromEnv;
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+}
+
+export const MCP_ERROR_LOG_MAX_BYTES = 256 * 1024;
+
+/**
+ * Best-effort crash journal for the MCP host. A host that dies silently takes every
+ * running worker down with it, so transport and handler faults are recorded here
+ * instead of being printed into the JSON-RPC stdout stream.
+ */
+export function appendMcpErrorLog(dataDir, kind, err, { now = Date.now } = {}) {
+  if (!dataDir) return false;
+  try {
+    const logPath = join(dataDir, 'external-workers', 'mcp-error.log');
+    const detail = (() => {
+      if (err instanceof Error) {
+        const stack = typeof err.stack === 'string' && err.stack.trim() ? `\n${err.stack.trim()}` : '';
+        return `${err.code ? `[${err.code}] ` : ''}${err.message || String(err)}${stack}`;
+      }
+      if (typeof err === 'string') return err;
+      try { return JSON.stringify(err); } catch { return String(err); }
+    })();
+    const line = `${new Date(Number(now) || Date.now()).toISOString()} ${String(kind || 'error').slice(0, 64)} ${redactSensitiveText(String(detail)).slice(0, 4000)}\n`;
+    let existing = '';
+    try { existing = readFileSync(logPath, 'utf8'); } catch {}
+    let next = existing + line;
+    if (Buffer.byteLength(next) > MCP_ERROR_LOG_MAX_BYTES) {
+      // Rotate at a line boundary near the tail half so the result stays valid UTF-8
+      // and the newest crash reason always survives the cap.
+      const bytes = Buffer.from(next, 'utf8');
+      const searchFrom = Math.max(0, bytes.length - Math.floor(MCP_ERROR_LOG_MAX_BYTES / 2));
+      const boundary = bytes.indexOf(0x0a, searchFrom);
+      next = (boundary >= 0 ? bytes.subarray(boundary + 1) : bytes.subarray(searchFrom)).toString('utf8');
+    }
+    atomicWriteFile(logPath, next, { encoding: 'utf8', mode: 0o600, dirMode: 0o700 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeWaitMs(raw, asyncRequested) {
@@ -2069,8 +2109,9 @@ async function settleWithin(promise, timeoutMs) {
 }
 
 function startStdioServer() {
+  const serverDataDir = resolveDataDir();
   const server = createExternalAgentMcpServer({
-    dataDir: resolveDataDir()
+    dataDir: serverDataDir
   });
 
   const inFlightDispatches = new Set();
@@ -2101,11 +2142,36 @@ function startStdioServer() {
       } catch {}
       await settleWithin(Promise.allSettled([...inFlightDispatches]), 2000);
       await settleWithin(new Promise(resolvePromise => process.stdout.write('', resolvePromise)), 500);
-    })().finally(() => process.exit(0));
+    })().finally(() => {
+      process.removeListener('unhandledRejection', onUnhandledRejection);
+      process.removeListener('uncaughtException', onUncaughtException);
+      process.exit(0);
+    });
     return shutdownTask;
   };
 
-  process.stdout.on('error', () => {});
+  // A closed pipe must never crash the host: losing the JSON-RPC stream is not a
+  // reason to kill every background worker this process is babysitting.
+  process.stdout.on('error', err => {
+    appendMcpErrorLog(serverDataDir, 'stdout', err);
+  });
+  process.stderr.on('error', () => {});
+
+  const onUnhandledRejection = reason => {
+    appendMcpErrorLog(serverDataDir, 'unhandledRejection', reason);
+  };
+  const onUncaughtException = err => {
+    appendMcpErrorLog(serverDataDir, 'uncaughtException', err);
+    const code = err?.code;
+    // Transport and IPC shutdown noise is recoverable: keep the workers alive.
+    if (code === 'EPIPE' || code === 'ERR_IPC_CHANNEL_CLOSED' || code === 'ERR_STREAM_DESTROYED') return;
+    if (code === 'ECONNRESET' || code === 'ERR_STREAM_WRITE_AFTER_END') return;
+    // Do not run the graceful shutdown here: it suppresses completion batches the
+    // Sidecar needs to recover and notify the parent with after a crash.
+    process.exit(1);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+  process.on('uncaughtException', onUncaughtException);
 
   let buffer = '';
   process.stdin.setEncoding('utf8');
