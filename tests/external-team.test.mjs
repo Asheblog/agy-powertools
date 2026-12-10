@@ -1103,6 +1103,7 @@ test('reopenTeamTasks reopens every failed task, resets failed members, and flip
   assert.equal(before.tasks[0].owner, 'alpha');
   assert.equal(before.tasks[1].blockedByFailed, true);
   assert.equal(before.members.find(member => member.name === 'alpha').status, 'failed');
+  assert.deepEqual(reopenTeamTasks({ dataDir, teamId, allFailed: false }).reopenedTaskIds, []);
 
   const reopened = reopenTeamTasks({ dataDir, teamId });
   assert.equal(reopened.ok, true, reopened.error);
@@ -1376,6 +1377,26 @@ test('reconcileDeadRunningWorkers sweeps a dead host, fails its task, and resolv
   assert.deepEqual(secondSweep.reconciled, []);
   assert.equal(JSON.parse(readFileSync(join(liveDir, `${liveId}.json`), 'utf8')).record.status, 'running');
   assert.equal(JSON.parse(readFileSync(join(liveDir, `${pidlessId}.json`), 'utf8')).record.status, 'running');
+});
+
+test('dead-host sweep does not fail a replacement team member', t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-replacement-');
+  t.after(clean);
+  const teamId = 'team_replacement';
+  createTeam({ dataDir, teamId, title: 'Replacement', tasks: [{ id: 't1', title: 'Work' }] });
+  const identity = { dataDir, teamId, memberName: 'alpha', sessionId: 'ext_new', runId: 'run_new' };
+  assert.equal(registerTeamMember({ ...identity, pid: process.pid }).ok, true);
+  assert.equal(claimTeamTask({ ...identity, taskId: 't1' }).ok, true);
+  const liveDir = join(dataDir, 'external-workers', 'live-status');
+  mkdirSync(liveDir, { recursive: true });
+  writeFileSync(join(liveDir, 'ext_old.json'), JSON.stringify({ updatedAt: 2000, record: {
+    teamId, memberName: 'alpha', sessionId: 'ext_old', runId: 'run_old', hostPid: 999_992,
+    status: 'running', startedAt: 1000, updatedAt: 2000
+  } }));
+  assert.equal(reconcileDeadRunningWorkers({ dataDir, isPidAlive: () => false }).reconciled.length, 1);
+  const { team } = getTeam({ dataDir, teamId });
+  assert.equal(team.members[0].status, 'running');
+  assert.equal(team.tasks[0].status, 'in_progress');
 });
 
 test('the service exposes reopenTeamTasks behind the external subagent setting', async t => {

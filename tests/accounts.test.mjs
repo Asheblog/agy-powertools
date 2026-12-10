@@ -10324,6 +10324,11 @@ test('SubagentWorkspaceView routes agy-team-reopen-btn through env.reopenExterna
   assert.equal(ui.collectText(boardError).trim(), 'Team not found: team_alpha');
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(errorTree)), false);
 
+  ui.find(errorTree, 'agy-team-board-refresh').props.onClick();
+  await settle();
+  const refreshedTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  assert.equal(ui.find(refreshedTree, 'agy-team-board-error'), null, 'manual refresh clears stale action feedback');
+
   // Hosts without the reopen bridge never render the action at all.
   const legacyUi = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
     externalWorkers: () => workerStatus,

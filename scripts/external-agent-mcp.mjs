@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +44,7 @@ import {
 } from '../lib/external-wakeup.mjs';
 import { atomicWriteFile } from '../lib/atomic-fs.mjs';
 import { MAX_STEER_MESSAGE_CHARS } from '../lib/external-steering.mjs';
+import { redactSensitiveText } from '../lib/sensitive-text.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(__dirname, '..');
@@ -83,9 +84,7 @@ export const MCP_ERROR_LOG_MAX_BYTES = 256 * 1024;
 export function appendMcpErrorLog(dataDir, kind, err, { now = Date.now } = {}) {
   if (!dataDir) return false;
   try {
-    const dir = join(dataDir, 'external-workers');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const logPath = join(dir, 'mcp-error.log');
+    const logPath = join(dataDir, 'external-workers', 'mcp-error.log');
     const detail = (() => {
       if (err instanceof Error) {
         const stack = typeof err.stack === 'string' && err.stack.trim() ? `\n${err.stack.trim()}` : '';
@@ -94,13 +93,14 @@ export function appendMcpErrorLog(dataDir, kind, err, { now = Date.now } = {}) {
       if (typeof err === 'string') return err;
       try { return JSON.stringify(err); } catch { return String(err); }
     })();
-    const line = `${new Date(Number(now) || Date.now()).toISOString()} ${String(kind || 'error').slice(0, 64)} ${String(detail).slice(0, 4000)}\n`;
+    const line = `${new Date(Number(now) || Date.now()).toISOString()} ${String(kind || 'error').slice(0, 64)} ${redactSensitiveText(String(detail)).slice(0, 4000)}\n`;
     let existing = '';
     try { existing = readFileSync(logPath, 'utf8'); } catch {}
     let next = existing + line;
-    if (next.length > MCP_ERROR_LOG_MAX_BYTES) {
-      // Keep the tail half so the newest crash reason always survives the cap.
-      next = next.slice(next.length - Math.floor(MCP_ERROR_LOG_MAX_BYTES / 2));
+    if (Buffer.byteLength(next) > MCP_ERROR_LOG_MAX_BYTES) {
+      // Rotate at a line boundary so the tail remains valid UTF-8.
+      const bytes = Buffer.from(next);
+      next = bytes.subarray(bytes.indexOf(0x0a, bytes.length - MCP_ERROR_LOG_MAX_BYTES / 2) + 1);
     }
     atomicWriteFile(logPath, next, { encoding: 'utf8', mode: 0o600, dirMode: 0o700 });
     return true;
@@ -2057,7 +2057,10 @@ export function createExternalAgentMcpServer({
       if (typeof service.reopenTeamTasks !== 'function') {
         return { ok: false, code: 'team-unavailable', error: 'Shared task teams are not available in this server build.' };
       }
-      const requestedTaskIds = Array.isArray(args.taskIds) ? args.taskIds : [];
+      if (args.taskIds !== undefined && !Array.isArray(args.taskIds)) {
+        return { ok: false, code: 'invalid-task-ids', error: 'taskIds must be an array' };
+      }
+      const requestedTaskIds = args.taskIds ?? [];
       const reopened = service.reopenTeamTasks({
         teamId: reopenTeamId,
         taskIds: requestedTaskIds,
@@ -2474,11 +2477,9 @@ function startStdioServer() {
     // Transport and IPC shutdown noise is recoverable: keep the workers alive.
     if (code === 'EPIPE' || code === 'ERR_IPC_CHANNEL_CLOSED' || code === 'ERR_STREAM_DESTROYED') return;
     if (code === 'ECONNRESET' || code === 'ERR_STREAM_WRITE_AFTER_END') return;
-    // Anything else is unrecoverable: finish cleanly so workers are not orphaned by
-    // a half-dead host and the next launch starts from a reconciled state.
-    process.removeListener('unhandledRejection', onUnhandledRejection);
-    process.removeListener('uncaughtException', onUncaughtException);
-    finishStdioShutdown().catch(() => {});
+    // Do not run graceful shutdown here: it suppresses completion batches that
+    // the Sidecar needs to recover and notify the parent after a crash.
+    process.exit(1);
   };
   process.on('unhandledRejection', onUnhandledRejection);
   process.on('uncaughtException', onUncaughtException);

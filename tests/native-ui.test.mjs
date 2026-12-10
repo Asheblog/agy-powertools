@@ -19899,7 +19899,7 @@ test('native-ui env exposes reopenExternalTeamTasks bridging external.team.reope
   const junkStart = hostCalls.length;
   await env.reopenExternalTeamTasks('team_alpha', 'not-an-array');
   const junkCall = hostCalls.slice(junkStart)[0];
-  assert.equal(junkCall.allFailed, true, 'a non-array taskIds argument must fall back to allFailed');
+  assert.equal(junkCall.allFailed, false, 'a malformed task selection must not request a batch reopen');
 
   // Existing external.workers.* order and timeouts stay untouched by the new bridge.
   timeouts.length = 0;

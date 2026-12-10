@@ -235,10 +235,10 @@ if (isDirectRun) {
   // Never keep the process alive just for the watchdog.
   deadWorkerReconcileTimer.unref?.();
   const stopWithFlush = async opts => {
+    if (deadWorkerReconcileTimer) clearInterval(deadWorkerReconcileTimer);
     try {
       await stop(opts);
     } finally {
-      if (deadWorkerReconcileTimer) clearInterval(deadWorkerReconcileTimer);
       destroyProxyPools();
       await flushPendingAnalyticsWrites({ timeoutMs: 2000 });
     }

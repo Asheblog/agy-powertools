@@ -1333,6 +1333,17 @@ test('the MCP stdio host swallows transport faults and journals them instead of 
   assert.match(src, /process\.removeListener\('unhandledRejection', onUnhandledRejection\);[\s\S]*?process\.removeListener\('uncaughtException', onUncaughtException\);[\s\S]*?process\.exit\(0\);/);
 });
 
+test('the watchdog does not treat a newer run as the pinned batch result', async t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-wakeup-run-mismatch-');
+  t.after(clean);
+  const sessionId = 'ext_reused';
+  writeLiveStatusFixture(dataDir, sessionId, { sessionId, runId: 'run_new', status: 'completed' });
+  createOrUpdateBatch({ dataDir, batchId: 'batch_old_run', members: [{ sessionId, runId: 'run_old' }],
+    ownerConversationId: 'conv-old-run', ownerVerified: true, notifyOnComplete: true });
+  const result = await reconcileDeadWorkerBatches({ dataDir });
+  assert.deepEqual(result.recorded, []);
+});
+
 test('the Sidecar watchdog wires a non-blocking 15s dead-worker batch sweep that stops on flush', () => {
   const mainSrc = readFileSync(new URL('../sidecars/inspector/main.mjs', import.meta.url), 'utf8');
   assert.match(mainSrc, /import \{ handleSidecarExternalWake, isAgentApiWakeAvailable, reconcileDeadWorkerBatches \} from '\.\.\/\.\.\/lib\/external-wakeup\.mjs';/);

@@ -1,11 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { createExternalAgentService } from '../lib/external-agent.mjs';
 import { claimTeamTask, updateTeamMemberStatus } from '../lib/external-team.mjs';
-import { createExternalAgentMcpServer, TOOLS } from '../scripts/external-agent-mcp.mjs';
+import { createOrUpdateBatch, readBatch } from '../lib/external-wakeup.mjs';
+import { appendMcpErrorLog, createExternalAgentMcpServer, MCP_ERROR_LOG_MAX_BYTES, TOOLS } from '../scripts/external-agent-mcp.mjs';
 
 function makeDataDir(prefix = 'agy-team-mcp-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -46,6 +52,86 @@ async function callTool(mcp, name, args = {}) {
   const result = await mcp.handleToolCall({ name, arguments: args });
   return { isError: result.isError, payload: JSON.parse(result.content[0].text) };
 }
+
+test('MCP crash journal caps UTF-8 bytes and redacts credentials', t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const logPath = join(dataDir, 'external-workers', 'mcp-error.log');
+  const credential = ['fake', 'journal', 'credential'].join('-');
+  for (let i = 0; i < 32; i++) {
+    assert.equal(appendMcpErrorLog(dataDir, 'stdout', `entry-${i} apiKey=${credential} ${'界'.repeat(3900)}`), true);
+    assert.ok(statSync(logPath).size <= MCP_ERROR_LOG_MAX_BYTES);
+  }
+  const log = readFileSync(logPath, 'utf8');
+  assert.ok(log.includes('entry-31 apiKey=[REDACTED]'));
+  assert.ok(!log.includes(credential));
+  assert.ok(!log.includes('�'), 'rotation must preserve valid UTF-8');
+});
+
+test('MCP stdio survives transport faults and preserves the completion batch on a fatal fault', { timeout: 5000 }, async t => {
+  const dataDir = makeDataDir();
+  const upstream = createServer(req => { req.resume(); });
+  let child;
+  let closed;
+  t.after(async () => {
+    if (child?.exitCode === null) child.kill();
+    await closed;
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const providersPath = join(dataDir, 'ai-providers.json');
+  const providers = JSON.parse(readFileSync(providersPath, 'utf8'));
+  providers.providers[0].baseUrl = 'http://127.0.0.1:' + upstream.address().port + '/v1';
+  writeFileSync(providersPath, JSON.stringify(providers));
+  const entry = fileURLToPath(new URL('../scripts/external-agent-mcp.mjs', import.meta.url));
+  const preload = 'data:text/javascript,' + encodeURIComponent(`
+    process.on('message', kind => {
+      if (kind === 'fatal') throw new Error('fatal host fault');
+      process.stdout.emit('error', Object.assign(new Error('closed stdout'), { code: 'EPIPE' }));
+      Promise.reject(new Error('background fault'));
+      setImmediate(() => process.send('faults delivered'));
+    });
+  `);
+  child = fork(entry, { execArgv: ['--import', preload], env: { ...process.env, PLUGIN_DATA: dataDir }, silent: true });
+  closed = once(child, 'close');
+  child.stderr.resume();
+  const stdout = createInterface({ input: child.stdout });
+  const ping = async id => {
+    const output = once(stdout, 'line');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' }) + '\n');
+    assert.deepEqual(JSON.parse((await output)[0]), { jsonrpc: '2.0', id, result: {} });
+  };
+  await ping(1);
+  const recovered = once(child, 'message');
+  child.send('recoverable');
+  assert.equal((await recovered)[0], 'faults delivered');
+  await ping(2);
+
+  const upstreamRequest = once(upstream, 'request');
+  child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'external_worker_run', arguments: { prompt: 'Wait for provider', cwd: dataDir, waitMs: 0 } }
+  }) + '\n');
+  await upstreamRequest;
+  const [worker] = createExternalAgentService({ dataDir }).getWorkerStatus().active;
+  assert.equal(worker.pid, child.pid);
+  const batchId = 'batch_mcp_crash_test';
+  const batch = createOrUpdateBatch({
+    dataDir, batchId, members: [{ sessionId: worker.sessionId, runId: worker.runId }],
+    ownerConversationId: 'conv-crash-test', ownerVerified: true, notifyOnComplete: true
+  });
+  assert.equal(batch.state, 'armed');
+  child.send('fatal');
+  assert.deepEqual(await closed, [1, null]);
+  assert.equal(readBatch({ dataDir, batchId }).state, 'armed', 'the Sidecar can recover the completion wake after the crash');
+  const log = readFileSync(join(dataDir, 'external-workers', 'mcp-error.log'), 'utf8');
+  assert.match(log, /stdout \[EPIPE\] closed stdout/);
+  assert.match(log, /unhandledRejection background fault/);
+  assert.match(log, /uncaughtException fatal host fault/);
+});
 
 test('MCP exposes the two team tools with the documented schemas', () => {
   const names = TOOLS.map(tool => tool.name);
@@ -216,6 +302,9 @@ test('external_team_status({ action: "reopen" }) recovers a failed board over MC
   assert.equal(deadBoard.payload.team.status, 'failed');
   assert.equal(deadBoard.payload.team.tasks[0].blockedByFailed, false);
   assert.equal(deadBoard.payload.team.tasks[1].blockedByFailed, true);
+
+  const malformed = await callTool(mcp, 'external_team_status', { teamId, action: 'reopen', taskIds: 't1' });
+  assert.equal(malformed.payload.code, 'invalid-task-ids');
 
   // Reopen without taskIds reopens every failed task.
   const reopened = await callTool(mcp, 'external_team_status', { teamId, action: 'reopen' });
