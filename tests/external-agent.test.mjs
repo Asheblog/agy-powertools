@@ -4078,6 +4078,48 @@ test('a cold continuation matches repeated tool call IDs one result at a time', 
   assert.deepEqual(readSession(initial.sessionId).messages.slice(0, crashed.messages.length), crashed.messages);
 });
 
+test('malformed tool-call parse errors retry at most twice, then succeed or fail without unbounded retries', async t => {
+  const malformed = 'the model returned a tool call that could not be parsed; retry the request or try a different model';
+  const failure = { ok: false, code: 'provider-error', status: 400, providerCode: 'tool_use_failed', error: malformed, retryAfterMs: 0 };
+
+  let recoverCalls = 0;
+  const recovered = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => {
+      recoverCalls += 1;
+      if (recoverCalls < 3) return failure;
+      return { ok: true, text: 'Recovered after a malformed tool call', thinking: '', toolCalls: [], usage: { inputTokens: 10, outputTokens: 4 } };
+    }
+  });
+  const recoveredResult = await recovered.service.runWorker({ prompt: 'Retry a malformed tool call', cwd: recovered.cwd });
+  assert.equal(recoverCalls, 3);
+  assert.equal(recoveredResult.ok, true, recoveredResult.error);
+
+  let failCalls = 0;
+  const failed = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => {
+      failCalls += 1;
+      return failure;
+    }
+  });
+  const failedResult = await failed.service.runWorker({ prompt: 'Break on a malformed tool call', cwd: failed.cwd });
+  assert.equal(failCalls, 3, 'Two retries plus the initial attempt, then a clean failure');
+  assert.equal(failedResult.ok, false);
+  assert.equal(failedResult.code, 'provider-error');
+  assert.match(failedResult.error, /could not be parsed/);
+
+  // The same HTTP 400 without a malformed tool-call signature still fails fast.
+  let plainCalls = 0;
+  const plain = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async () => {
+      plainCalls += 1;
+      return { ok: false, code: 'http-error', status: 400, error: 'HTTP 400: invalid request schema', retryAfterMs: 0 };
+    }
+  });
+  const plainResult = await plain.service.runWorker({ prompt: 'Fail fast on a schema 400', cwd: plain.cwd });
+  assert.equal(plainCalls, 1);
+  assert.equal(plainResult.ok, false);
+});
+
 test('HTTP 529 retries and clears stale partial draft while HTTP 400 fails immediately without retry', async t => {
   let attempt529 = 0;
   const { cwd, service: svc529 } = makeDirectWorkerFixture(t, {
