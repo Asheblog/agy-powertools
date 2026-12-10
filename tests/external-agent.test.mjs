@@ -1052,7 +1052,7 @@ test('ask supports ignoreDisabled for tests, rejects CLI targets, and enforces 6
   }
 });
 
-test('scripts/external-agent-mcp.mjs exposes six tools and enforces disabled state over stdio JSON-RPC', async () => {
+test('scripts/external-agent-mcp.mjs exposes seven tools and enforces disabled state over stdio JSON-RPC', async () => {
   const tmp = makeTempDir('agy-mcp-');
   try {
     writeFileSync(join(tmp.dir, 'settings.json'), JSON.stringify({
@@ -1120,7 +1120,8 @@ test('scripts/external-agent-mcp.mjs exposes six tools and enforces disabled sta
         'external_worker_run',
         'external_wait_workers',
         'external_stop_worker',
-        'external_worktree_action'
+        'external_worktree_action',
+        'external_steer_worker'
       ]);
       const listTool = listToolsRes.result.tools.find(t => t.name === 'external_list_workers');
       const askTool = listToolsRes.result.tools.find(t => t.name === 'external_ask');
@@ -2193,7 +2194,8 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call co
         'external_worker_run',
         'external_wait_workers',
         'external_stop_worker',
-        'external_worktree_action'
+        'external_worktree_action',
+        'external_steer_worker'
       ]);
 
       // 2. Fast worker completes in 1 call before waitMs
@@ -2458,7 +2460,8 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
       'external_worker_run',
       'external_wait_workers',
       'external_stop_worker',
-      'external_worktree_action'
+      'external_worktree_action',
+      'external_steer_worker'
     ]);
 
     // 1. Mock service tests: timeout defaults/clamping, detached signal, duplicate call coalescing, progress scoping, pruning

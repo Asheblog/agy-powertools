@@ -4526,3 +4526,90 @@ test('fileRevealClickModifier UI labels and descriptions cover all 13 languages 
   }
   ctx.__agyLocalization.dispose();
 });
+test('live mid-flight steering strings localize cleanly across all 13 languages and all 10 wave4 packs', async () => {
+  const { wave4UiEntries } = await import('../lib/locales/wave4.mjs');
+  const forbiddenDot = /[\u00b7\u2022\u2027\u30fb]/u;
+  const panels = readFileSync('lib/native-panels.js', 'utf8');
+
+  const pairs = [
+    ['插话', 'Steer'],
+    ['运行中插话纠偏或回复子智能体…', 'Steer or reply while running...'],
+    ['已排入下一步执行', 'Queued for next step'],
+    ['等待回复', 'Waiting for reply'],
+    ['发送中…', 'Sending…']
+  ];
+
+  // Each string must exist as a genuine text() pair in the panels source.
+  for (const [zh, en] of pairs) {
+    assert.ok(
+      panels.includes(`text('${zh}','${en}')`),
+      `native-panels.js must contain a text() pair for ${en}`
+    );
+    assert.doesNotMatch(zh, forbiddenDot);
+    assert.doesNotMatch(en, forbiddenDot);
+    assert.doesNotMatch(toZhTw(zh), forbiddenDot);
+  }
+
+  // zh-CN / zh-TW / en behaviour, including clean conversion of every new glyph.
+  const context = vm.createContext({
+    document: { nodeType: 9, createTreeWalker: () => ({ nextNode: () => null }), querySelectorAll: () => [] },
+    NodeFilter: { SHOW_TEXT: 4 }, __agyToZhTw: toZhTw,
+    MutationObserver: class { observe() {} disconnect() {} }
+  });
+  vm.runInContext(readFileSync('lib/native-i18n.js', 'utf8'), context);
+  const { uiText } = context.__agyI18n;
+
+  assert.equal(toZhTw('运行中插话纠偏或回复子智能体…'), '執行中插話糾偏或回覆子智能體…');
+  assert.equal(toZhTw('插话'), '插話');
+  assert.equal(toZhTw('已排入下一步执行'), '已排入下一步執行');
+  assert.equal(toZhTw('等待回复'), '等待回覆');
+
+  const packs = ['fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'pt-BR', 'tr', 'th'];
+  assert.equal(packs.length, 10);
+  for (const language of SUPPORTED_LANGUAGES) {
+    const pack = getLocalePack(language);
+    context.__agyLocalePack = pack;
+    for (const [zh, en] of pairs) {
+      const translated = uiText(zh, en, language);
+      assert.ok(translated && translated.trim(), `${language}: missing translation for ${en}`);
+      assert.doesNotMatch(translated, forbiddenDot, `${language}: forbidden dot in ${en}`);
+      if (language === 'zh-CN') assert.equal(translated, zh);
+      else if (language === 'zh-TW') assert.equal(translated, toZhTw(zh), `zh-TW mismatch for ${en}`);
+      else if (language === 'en') assert.equal(translated, en);
+      else {
+        assert.ok(Object.hasOwn(pack.uiEntries, en), `${language}: missing uiEntries[${en}]`);
+        assert.equal(translated, pack.uiEntries[en], `${language}: uiText mismatch for ${en}`);
+        assert.notEqual(translated, en, `${language}: untranslated ${en}`);
+        if (language !== 'ja') {
+          assert.doesNotMatch(translated, /[\u4e00-\u9fff]/u, `${language}: CJK leak in ${en}`);
+        }
+      }
+    }
+  }
+
+  // wave4 pack parity for the new keys
+  for (const language of packs) {
+    const entries = wave4UiEntries(language);
+    assert.ok(Object.keys(entries).length > 0, `${language}: empty wave4 payload`);
+    for (const [, en] of pairs) {
+      const value = entries[en];
+      assert.ok(typeof value === 'string' && value.trim(), `${language}: missing wave4 key ${en}`);
+      assert.notEqual(value, en, `${language}: untranslated wave4 key ${en}`);
+      assert.doesNotMatch(value, forbiddenDot, `${language}: forbidden dot in ${en}`);
+      if (language !== 'ja') {
+        assert.doesNotMatch(value, /[\u4e00-\u9fff]/u, `${language}: CJK leak in ${en}`);
+      }
+    }
+  }
+
+  // The new testids must exist and carry no forbidden glyphs in copy
+  for (const testId of [
+    'agy-ext-subagent-steer',
+    'agy-ext-subagent-steer-notice',
+    'agy-subws-pending-question',
+    'agy-subws-question-option-',
+    'agy-external-worker-waiting-pill'
+  ]) {
+    assert.ok(panels.includes(testId), `native-panels.js must render ${testId}`);
+  }
+});

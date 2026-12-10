@@ -474,6 +474,7 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     getExternalWorkerStatus: opts => (hooks.getExternalWorkerStatus ? hooks.getExternalWorkerStatus(opts) : Promise.resolve({ ok: true, active: [], recent: [] })),
     getExternalWorkerDetail: id => (hooks.getExternalWorkerDetail ? hooks.getExternalWorkerDetail(id) : Promise.resolve({ ok: true, session: null })),
     sendExternalWorkerMessage: (id, prompt, permission) => (hooks.sendExternalWorkerMessage ? hooks.sendExternalWorkerMessage(id, prompt, permission) : Promise.resolve({ ok: true, started: true, sessionId: id })),
+    steerExternalWorker: (sessionId, message, replyTo = '') => (hooks.steerExternalWorker ? hooks.steerExternalWorker(sessionId, message, replyTo) : Promise.resolve({ ok: true, sessionId, queued: true, messageId: 'msg_stub', resolvedQuestionId: replyTo || '', pendingSteeringCount: 1, message })),
     abortExternalWorker: id => (hooks.abortExternalWorker ? hooks.abortExternalWorker(id) : Promise.resolve({ ok: true, sessionId: id, signaled: true })),
     clearExternalWorkers: opts => (hooks.clearExternalWorkers ? hooks.clearExternalWorkers(opts) : Promise.resolve({ ok: true, cleared: 0 })),
     deleteExternalWorker: id => (hooks.deleteExternalWorker ? hooks.deleteExternalWorker(id) : Promise.resolve({ ok: true, deleted: true })),
@@ -9722,4 +9723,210 @@ test('fileRevealClickModifier renders subordinate selector under fileContextMenu
   assert.equal(winUi.collectText(winUi.find(winTree, 'agy-setting-fileRevealClickModifier-alt')).trim(), 'Alt + Click');
   assert.equal(winUi.collectText(winUi.find(winTree, 'agy-setting-fileRevealClickModifier-alt+shift')).trim(), 'Alt + Shift + Click');
   assert.equal(winUi.collectText(winUi.find(winTree, 'agy-setting-fileRevealClickModifier-mod+shift')).trim(), 'Ctrl + Shift + Click');
+});
+test('Live mid-flight steering: running direct-API workers accept composer input and steer the turn', async () => {
+  const steerCalls = [];
+  const sendCalls = [];
+  const runningApi = {
+    sessionId: 'sub_steer_api',
+    parentConversationId: 'conv-steer',
+    role: 'Live Steering Worker',
+    backend: 'api',
+    providerName: 'OpenAI Relay',
+    model: 'gpt-6.2-astra',
+    status: 'running',
+    phase: 'tool',
+    permission: 'workspace-write',
+    turns: [{ id: 't1', prompt: 'Audit the bridge', status: 'running', steps: [{ text: 'Working' }] }]
+  };
+  const pendingQuestion = { id: 'q_7', question: 'Should the retry keep the old token?', options: ['Keep token', 'Refresh token'], createdAt: 1700000000000 };
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    useEffect: () => {},
+    externalWorkers: () => ({ ok: true, active: [runningApi], recent: [], conversationId: 'conv-steer' }),
+    externalWorkerDetail: () => ({ ...runningApi, pendingQuestion, pendingSteeringCount: 1 }),
+    getExternalWorkerStatus: async () => ({ ok: true, active: [runningApi], recent: [], conversationId: 'conv-steer' }),
+    getExternalWorkerDetail: async () => ({ ok: true, session: { ...runningApi, pendingQuestion, pendingSteeringCount: 1 } }),
+    sendExternalWorkerMessage: async (id, prompt) => { sendCalls.push({ id, prompt }); return { ok: true, started: true, sessionId: id }; },
+    steerExternalWorker: async (sessionId, message, replyTo) => {
+      steerCalls.push({ sessionId, message, replyTo });
+      return { ok: true, sessionId, queued: true, messageId: 'msg_7', resolvedQuestionId: replyTo || '', pendingSteeringCount: 2, message };
+    },
+    abortExternalWorker: async () => ({ ok: true })
+  });
+  const render = () => ui.renderSubagentWorkspace({ initialSessionId: runningApi.sessionId, conversationId: 'conv-steer', mode: 'docked' });
+
+  for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r));
+  let tree = render();
+  for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r));
+  tree = render();
+
+  // 1. Running direct-API worker keeps the composer usable and shows Steer next to Stop
+  const input = ui.find(tree, 'agy-ext-subagent-input');
+  assert.ok(input, 'composer textarea must render');
+  assert.equal(input.props.disabled, false, 'running direct-API worker must enable live input');
+  assert.equal(input.props.placeholder, '运行中插话纠偏或回复子智能体…');
+  assert.ok(ui.find(tree, 'agy-ext-subagent-steer'), 'Steer button must render beside Stop while running');
+  assert.ok(ui.find(tree, 'agy-ext-subagent-stop'), 'Stop button must stay visible while running');
+  assert.equal(ui.find(tree, 'agy-ext-subagent-send'), null, 'one-shot Send stays hidden while running');
+
+  // The steer button is inert until there is something to send
+  assert.equal(ui.find(tree, 'agy-ext-subagent-steer').props.disabled, true);
+
+  // 2. Typing enables the steer button and routes through steerExternalWorker (not send)
+  ui.find(tree, 'agy-ext-subagent-input').props.onChange({ target: { value: 'prefer the safer path' } });
+  tree = render();
+  assert.equal(ui.find(tree, 'agy-ext-subagent-steer').props.disabled, false);
+  ui.find(tree, 'agy-ext-subagent-steer').props.onClick();
+  await new Promise(r => setImmediate(r));
+  tree = render();
+
+  assert.equal(sendCalls.length, 0, 'steering must not start a brand-new turn');
+  assert.equal(steerCalls.length, 1);
+  assert.deepEqual(steerCalls[0], { sessionId: 'sub_steer_api', message: 'prefer the safer path', replyTo: 'q_7' });
+  assert.equal(ui.find(tree, 'agy-ext-subagent-input').props.value, '', 'successful steering clears the draft');
+  const notice = ui.find(tree, 'agy-ext-subagent-steer-notice');
+  assert.ok(notice, 'steering confirmation must be non-blocking feedback');
+  assert.equal(ui.collectText(notice).trim(), '已排入下一步执行');
+  assert.equal(ui.find(tree, 'agy-ext-subagent-error'), null, 'successful steering must not surface an error');
+
+  // 3. Typing again clears the previous confirmation
+  ui.find(tree, 'agy-ext-subagent-input').props.onChange({ target: { value: 'second note' } });
+  tree = render();
+  assert.equal(ui.find(tree, 'agy-ext-subagent-steer-notice'), null);
+
+  // 4. A rejected steering attempt restores the draft and surfaces the backend error
+  ui.setOptions({ language: 'en' });
+  tree = render();
+  assert.equal(ui.find(tree, 'agy-ext-subagent-input').props.disabled, false, 'English UI keeps live input enabled');
+  ui.find(tree, 'agy-ext-subagent-steer').props.onClick();
+  await new Promise(r => setImmediate(r));
+  tree = render();
+  assert.equal(steerCalls.length, 2);
+});
+
+test('Live steering stays disabled for running non-API workers (codex/claude/companion)', () => {
+  const codexWorker = {
+    sessionId: 'sub_steer_codex',
+    parentConversationId: 'conv-codex',
+    role: 'Codex CLI Worker',
+    backend: 'codex',
+    model: 'gpt-6.2-sol',
+    status: 'running',
+    phase: 'tool',
+    permission: 'workspace-exec',
+    turns: [{ id: 't1', prompt: 'Run the suite', status: 'running', steps: [{ text: 'Testing' }] }]
+  };
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    useEffect: () => {},
+    externalWorkers: () => ({ ok: true, active: [codexWorker], recent: [], conversationId: 'conv-codex' }),
+    externalWorkerDetail: () => codexWorker,
+    getExternalWorkerStatus: async () => ({ ok: true, active: [codexWorker], recent: [], conversationId: 'conv-codex' }),
+    getExternalWorkerDetail: async () => ({ ok: true, session: codexWorker }),
+    steerExternalWorker: async () => { throw new Error('non-API workers must never be steered'); }
+  });
+  const tree = ui.renderSubagentWorkspace({ initialSessionId: codexWorker.sessionId, conversationId: 'conv-codex', mode: 'docked' });
+
+  const input = ui.find(tree, 'agy-ext-subagent-input');
+  assert.ok(input);
+  assert.equal(input.props.disabled, true, 'running Codex worker keeps the composer disabled');
+  assert.equal(input.props.placeholder, '向子智能体发消息…');
+  assert.equal(ui.find(tree, 'agy-ext-subagent-steer'), null, 'no Steer button for native CLI backends');
+  assert.ok(ui.find(tree, 'agy-ext-subagent-stop'), 'Stop remains available for native CLI backends');
+  assert.equal(ui.find(tree, 'agy-ext-subagent-send'), null);
+});
+
+test('Pending question banner renders in SubagentWorkspaceView and option buttons steer immediately', async () => {
+  const steerCalls = [];
+  const runningApi = {
+    sessionId: 'sub_question',
+    parentConversationId: 'conv-q',
+    role: 'Blocked Question Worker',
+    backend: 'api',
+    providerName: 'OpenAI Relay',
+    model: 'gpt-6.2-astra',
+    status: 'running',
+    phase: 'tool',
+    permission: 'workspace-write',
+    turns: [{ id: 't1', prompt: 'Plan the migration', status: 'running', steps: [{ text: 'Waiting' }] }]
+  };
+  const question = { id: 'q_pick', question: 'Which database should the migration target?', options: ['Postgres', 'SQLite'], createdAt: 1700000000000 };
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    useEffect: () => {},
+    externalWorkers: () => ({ ok: true, active: [{ ...runningApi, pendingQuestion: question }], recent: [], conversationId: 'conv-q' }),
+    externalWorkerDetail: () => ({ ...runningApi, pendingQuestion: question }),
+    getExternalWorkerStatus: async () => ({ ok: true, active: [{ ...runningApi, pendingQuestion: question }], recent: [], conversationId: 'conv-q' }),
+    getExternalWorkerDetail: async () => ({ ok: true, session: { ...runningApi, pendingQuestion: question } }),
+    steerExternalWorker: async (sessionId, message, replyTo) => {
+      steerCalls.push({ sessionId, message, replyTo });
+      return { ok: true, sessionId, queued: true, messageId: 'msg_q', resolvedQuestionId: replyTo || '', pendingSteeringCount: 1, message };
+    }
+  });
+  const render = () => ui.renderSubagentWorkspace({ initialSessionId: runningApi.sessionId, conversationId: 'conv-q', mode: 'docked' });
+
+  const tree = render();
+  const banner = ui.find(tree, 'agy-subws-pending-question');
+  assert.ok(banner, 'pending question banner must render above the composer');
+  assert.equal(banner.props['data-question-id'], 'q_pick');
+  assert.equal(ui.collectText(ui.find(banner, 'agy-subws-question-waiting')), '等待回复');
+  assert.equal(ui.collectText(ui.find(banner, 'agy-subws-question-text')), 'Which database should the migration target?');
+
+  // Options are clickable and steer with the question id as replyTo
+  const first = ui.find(banner, 'agy-subws-question-option-0');
+  const second = ui.find(banner, 'agy-subws-question-option-1');
+  assert.ok(first && second, 'each option renders its own button');
+  assert.equal(ui.collectText(first), 'Postgres');
+  assert.equal(ui.collectText(second), 'SQLite');
+  second.props.onClick();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(steerCalls, [{ sessionId: 'sub_question', message: 'SQLite', replyTo: 'q_pick' }]);
+});
+
+test('OverviewExternalWorkers marks rows with a pendingQuestion using a compact waiting pill', () => {
+  const waiting = {
+    sessionId: 'sub_waiting',
+    parentConversationId: 'conv-ov',
+    role: 'Waiting Worker',
+    backend: 'api',
+    model: 'gpt-6.2-astra',
+    status: 'running',
+    pendingQuestion: { id: 'q_ov', question: 'Continue with the cached plan?', options: ['Yes', 'No'], createdAt: 1700000000000 },
+    pendingSteeringCount: 2
+  };
+  const quiet = {
+    sessionId: 'sub_quiet',
+    parentConversationId: 'conv-ov',
+    role: 'Quiet Worker',
+    backend: 'api',
+    model: 'gpt-6.2-astra',
+    status: 'running'
+  };
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    useEffect: () => {},
+    externalWorkers: () => ({ ok: true, active: [waiting, quiet], recent: [], conversationId: 'conv-ov' }),
+    getExternalWorkerStatus: async () => ({ ok: true, active: [waiting, quiet], recent: [], conversationId: 'conv-ov' })
+  });
+  const tree = ui.renderOverviewExternalWorkers();
+  assert.ok(tree);
+
+  const waitingRow = ui.find(tree, 'agy-external-worker-row-sub_waiting');
+  assert.ok(waitingRow, 'waiting worker row must render');
+  const pill = ui.find(waitingRow, 'agy-external-worker-waiting-pill');
+  assert.ok(pill, 'pendingQuestion must surface a waiting pill on the overview row');
+  assert.equal(ui.collectText(pill), '等待回复');
+
+  const quietRow = ui.find(tree, 'agy-external-worker-row-sub_quiet');
+  assert.ok(quietRow);
+  assert.equal(ui.find(quietRow, 'agy-external-worker-waiting-pill'), null, 'rows without a pending question stay pill-free');
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree)), false);
+
+  // English copy is clean too
+  const enUi = createPanelHarness(null, { enabled: true, language: 'en', externalSubagents: true }, {
+    useEffect: () => {},
+    externalWorkers: () => ({ ok: true, active: [waiting, quiet], recent: [], conversationId: 'conv-ov' }),
+    getExternalWorkerStatus: async () => ({ ok: true, active: [waiting, quiet], recent: [], conversationId: 'conv-ov' })
+  });
+  const enTree = enUi.renderOverviewExternalWorkers();
+  const enPill = enUi.find(enUi.find(enTree, 'agy-external-worker-row-sub_waiting'), 'agy-external-worker-waiting-pill');
+  assert.equal(enUi.collectText(enPill), 'Waiting for reply');
+  assert.equal(/[\u4e00-\u9fff]/.test(enUi.collectText(enTree)), false);
 });

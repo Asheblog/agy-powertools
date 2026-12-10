@@ -7,7 +7,10 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serveRuntime, runtimeRecords } from '../lib/runtime-control.mjs';
 import {
+  armAndDispatchQuestionWake,
+  buildQuestionWakeupEnvelope,
   buildSafeWakeupEnvelope,
+  canonicalToolName,
   consumeOwnerClaim,
   createOrUpdateBatch,
   dispatchWakeViaSidecarOrLocal,
@@ -25,6 +28,47 @@ import { createExternalAgentMcpServer } from '../scripts/external-agent-mcp.mjs'
 
 const HOOK_SCRIPT = fileURLToPath(new URL('../scripts/external-worker-hook.mjs', import.meta.url));
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
+
+test('steer hook claims are bound to the worker session and supplied call ID', t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const toolName = 'external_steer_worker';
+  const args = { sessionId: 'ext_worker1' };
+  const hook = runHookProcess({ conversationId: 'conv-owner', toolCall: { name: toolName, id: 'call-1', args } }, dataDir);
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, toolCallId: 'call-1', sessionId: 'ext_other' }).verified, false);
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, toolCallId: 'call-2', ...args }).verified, false);
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, toolCallId: 'call-1', ...args }).conversationId, 'conv-owner');
+
+  // The canonicalizer must accept the bare and namespaced steer names only.
+  assert.equal(canonicalToolName('external_steer_worker'), 'external_steer_worker');
+  assert.equal(canonicalToolName('mcp__agy-powertools_external__external_steer_worker'), 'external_steer_worker');
+  assert.equal(canonicalToolName('external_steer_worker_backup'), '');
+});
+
+test('question envelope keeps valid JSON and its closing delimiter within budget', () => {
+  const envelope = buildQuestionWakeupEnvelope({
+    batchId: 'b'.repeat(128), sessionId: 's'.repeat(128), runId: 'r'.repeat(128),
+    questionId: 'q'.repeat(64), role: '<worker>', question: '<context> '.repeat(120),
+    options: ['<first>'.repeat(20), '<second>'.repeat(20), '<third>'.repeat(20)]
+  });
+  assert.ok(envelope.length <= 1200);
+  assert.ok(envelope.endsWith('</SYSTEM_MESSAGE>'));
+  const metadata = envelope.split('\n')[2];
+  assert.doesNotMatch(metadata, /[<>]/);
+  assert.match(JSON.parse(metadata).question, /^<context>/);
+});
+
+test('question wake honors settings and cannot inherit an owner from a different run', async t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const args = { dataDir, sessionId: 'ext_worker1', runId: 'run_current', questionId: 'q_1', question: 'Proceed?' };
+  createOrUpdateBatch({ dataDir, batchId: 'batch_old', members: [{ sessionId: args.sessionId, runId: 'run_old' }],
+    ownerConversationId: 'conv-old', ownerVerified: true, notifyOnComplete: true });
+  assert.equal((await armAndDispatchQuestionWake(args)).reason, 'owner-unverified');
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ externalNativeWakeup: false }));
+  assert.equal((await armAndDispatchQuestionWake({ ...args, ownerVerified: true, ownerConversationId: 'conv-owner' })).reason, 'setting-disabled');
+});
 
 function makeTempDir(prefix = 'agy-wakeup-test-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -83,11 +127,13 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
       'mcp_agy-powertools_external_external_worker_run',
       'external_wait_workers',
       'external_stop_worker',
-      'external_worktree_action'
+      'external_worktree_action',
+      'external_steer_worker',
+      'mcp__agy-powertools_external__external_steer_worker'
     ]) {
       assert.match(name, matcherRe);
     }
-    for (const name of ['run_command', 'mcp__other__read_file', 'external_worker_run_backup']) {
+    for (const name of ['run_command', 'mcp__other__read_file', 'external_worker_run_backup', 'external_steer_worker_backup']) {
       assert.doesNotMatch(name, matcherRe);
     }
     assert.equal(wakeHook.PreToolUse[0].hooks[0].command, 'node ./scripts/external-worker-hook.mjs');
