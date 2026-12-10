@@ -134,6 +134,30 @@ test('General and Motion settings written through RPC survive a native host rest
   });
 });
 
+test('Cloud usage RPC updates the dashboard and ignores a replayed request', async t => {
+  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-host-cloud-'));
+  t.after(() => rmSync(appDataDir, { recursive: true, force: true }));
+  const { rpc } = await startHost(t, {
+    evaluateProbe: () => ({ result: { value: { isHub: true } } }),
+    env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir }
+  });
+  const empty = await rpc('dashboard');
+  assert.deepEqual(empty.requests, []);
+  const batch = {
+    conversationId: 'cloud-conversation', accountEmail: 'alice@example.com', projectName: 'Test project',
+    rows: [{ timestampMs: Date.now() - 2000, modelEnum: 1535, stepIndex: 1, providerRequestId: 'request-1', inputTokens: 18, outputTokens: 5 }]
+  };
+  assert.equal((await rpc('usage.recordCloud', undefined, { batch })).added, 1);
+  const captured = await rpc('dashboard', undefined, { knownDataVersion: empty.dataVersion });
+  assert.equal(captured.requests.length, 1);
+  assert.equal(captured.requests[0].source, 'cloud');
+  assert.equal(captured.requests[0].accountEmail, batch.accountEmail);
+  assert.equal(captured.days[0].tokens, 23);
+  assert.equal((await rpc('usage.recordCloud', undefined, { batch })).added, 0);
+  const unchanged = await rpc('dashboard');
+  assert.equal(unchanged.dataVersion, captured.dataVersion);
+});
+
 test('Thinking RPC forwards the cache opt-out and native shutdown flushes the translator', async t => {
   const options = [];
   let flushes = 0;
