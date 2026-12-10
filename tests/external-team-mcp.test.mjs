@@ -74,6 +74,13 @@ test('MCP exposes the two team tools with the documented schemas', () => {
   }
   assert.equal(create.inputSchema.properties.maxMessagesPerMember.type, 'integer');
   assert.equal(create.inputSchema.properties.maxMessageChars.type, 'integer');
+  // The published ceilings must match the relaxed DeepSeek Harness scale caps.
+  assert.equal(create.inputSchema.properties.maxMessagesPerMember.minimum, 1);
+  assert.equal(create.inputSchema.properties.maxMessagesPerMember.maximum, 64);
+  assert.equal(create.inputSchema.properties.maxMessageChars.minimum, 40);
+  assert.equal(create.inputSchema.properties.maxMessageChars.maximum, 8000);
+  assert.match(create.inputSchema.properties.maxMessagesPerMember.description, /default 64, max 64/);
+  assert.match(create.inputSchema.properties.maxMessageChars.description, /default 8000, max 8000/);
   assert.equal(create.inputSchema.additionalProperties, false);
 
   const status = TOOLS.find(tool => tool.name === 'external_team_status');
@@ -112,6 +119,7 @@ test('external_team_create builds a validated board, and external_team_status in
   assert.match(created.payload.teamId, /^team_[A-Za-z0-9]+$/);
   assert.equal(created.payload.team.conversationId, 'conv-team-mcp');
   assert.equal(created.payload.team.cwd, dataDir);
+  // Explicit tighter overrides are honored as-is.
   assert.deepEqual(created.payload.team.limits, { maxMessagesPerMember: 4, maxMessageChars: 200 });
   assert.equal(created.payload.summary.totalTasks, 2);
   assert.equal(created.payload.summary.ready, 1);
@@ -171,6 +179,51 @@ test('external_team_create builds a validated board, and external_team_status in
   assert.equal(removed.payload.deleted, true);
   assert.equal((await callTool(mcp, 'external_team_status', { teamId })).payload.code, 'team-not-found');
   assert.deepEqual((await callTool(mcp, 'external_team_status', {})).payload.teams, []);
+});
+
+test('external_team_create defaults to the relaxed 8000 / 64 / 512 mailbox caps over MCP', async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const service = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+
+  const created = await callTool(mcp, 'external_team_create', {
+    title: 'Default caps',
+    tasks: [{ id: 't1', title: 'Only task' }]
+  });
+  assert.equal(created.isError, false, created.payload.error);
+  assert.deepEqual(created.payload.team.limits, { maxMessagesPerMember: 64, maxMessageChars: 8000 });
+  assert.equal(created.payload.summary.messageCount, 0);
+
+  // A realistic JSON schema handoff survives the round trip untruncated.
+  const schema = JSON.stringify({
+    type: 'object',
+    required: ['sessionId', 'status'],
+    properties: {
+      sessionId: { type: 'string' },
+      status: { enum: ['pending', 'running', 'completed', 'failed'] },
+      changedFiles: { type: 'array', items: { type: 'string' } }
+    }
+  }, null, 2);
+  const sent = service.sendTeamMessage({
+    teamId: created.payload.teamId, from: 'alpha', to: 'beta', body: schema
+  });
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(sent.message.body, schema);
+
+  const detail = await callTool(mcp, 'external_team_status', { teamId: created.payload.teamId });
+  assert.equal(detail.payload.team.messages[0].body, schema);
+  assert.equal(detail.payload.summary.messageCount, 1);
+
+  // The service clamps out-of-range overrides to the new ceilings instead of failing.
+  const clamped = await callTool(mcp, 'external_team_create', {
+    title: 'Clamped caps',
+    tasks: [{ id: 't1', title: 'Only task' }],
+    maxMessagesPerMember: 500,
+    maxMessageChars: 500_000
+  });
+  assert.equal(clamped.isError, false, clamped.payload.error);
+  assert.deepEqual(clamped.payload.team.limits, { maxMessagesPerMember: 64, maxMessageChars: 8000 });
 });
 
 test('external_team_create rejects duplicate ids, unknown dependencies, and cycles over MCP', async t => {

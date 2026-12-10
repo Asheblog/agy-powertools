@@ -19,6 +19,12 @@ import {
   resolveParentConversationId
 } from '../lib/external-agent.mjs';
 import {
+  MAX_MESSAGE_BODY_CHARS,
+  MAX_MESSAGES_PER_MEMBER,
+  MAX_TEAM_MESSAGES,
+  MIN_MESSAGE_BODY_CHARS
+} from '../lib/external-team.mjs';
+import {
   allocateBatchId,
   allocateRunId,
   createOrUpdateBatch,
@@ -380,7 +386,7 @@ export const TOOLS = [
   },
   {
     name: 'external_team_create',
-    description: 'Create a Shared Task Team: a DAG task board plus a strict point-to-point mailbox shared by several Direct-API workers. Every task lists blockedBy dependencies (unknown ids and cycles are rejected) and optional writeScopes so parallel writers never touch the same files. Then launch each worker with external_worker_run({ teamId, memberName, prompt, cwd }). Workers claim tasks atomically, report concrete evidence on completion, hand off interfaces with team_send_message (no broadcast and no chatter), and block on team_wait_for_update instead of polling.',
+    description: `Create a Shared Task Team: a DAG task board plus a strict point-to-point mailbox shared by several Direct-API workers. Every task lists blockedBy dependencies (unknown ids and cycles are rejected) and optional writeScopes so parallel writers never touch the same files. Then launch each worker with external_worker_run({ teamId, memberName, prompt, cwd }). Workers claim tasks atomically, report concrete evidence on completion, hand off interfaces with team_send_message (no broadcast; one teammate per message), and block on team_wait_for_update instead of polling. The mailbox allows generous technical handoffs (up to ${MAX_MESSAGE_BODY_CHARS} characters per message, ${MAX_MESSAGES_PER_MEMBER} messages per member, ${MAX_TEAM_MESSAGES} per team) while still bounding runaway loops.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -442,12 +448,14 @@ export const TOOLS = [
         maxMessagesPerMember: {
           type: 'integer',
           minimum: 1,
-          description: 'Optional anti-chatter cap on messages each member may send (default 12, max 12).'
+          maximum: MAX_MESSAGES_PER_MEMBER,
+          description: `Optional anti-runaway cap on messages each member may send (default ${MAX_MESSAGES_PER_MEMBER}, max ${MAX_MESSAGES_PER_MEMBER}). Keep this generous: normal technical handoffs must never be truncated.`
         },
         maxMessageChars: {
           type: 'integer',
-          minimum: 40,
-          description: 'Optional mailbox message length cap (default 600, max 600).'
+          minimum: MIN_MESSAGE_BODY_CHARS,
+          maximum: MAX_MESSAGE_BODY_CHARS,
+          description: `Optional mailbox message length cap (default ${MAX_MESSAGE_BODY_CHARS}, max ${MAX_MESSAGE_BODY_CHARS}). Large enough for JSON schemas, stack traces, and multi-file contracts.`
         }
       },
       required: ['title', 'tasks'],

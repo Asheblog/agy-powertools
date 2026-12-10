@@ -10146,7 +10146,7 @@ test('external.team.* Host RPCs and native-ui env bridge dispatch list/detail/de
     status: 'active',
     createdAt: 10,
     updatedAt: 20,
-    limits: { maxMessagesPerMember: 12, maxMessageChars: 600 },
+    limits: { maxMessagesPerMember: 64, maxMessageChars: 8000 },
     members: [{
       name: 'planner',
       sessionId: 'sub_planner',

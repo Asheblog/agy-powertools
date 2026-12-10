@@ -9685,7 +9685,7 @@ const teamBoardFixture = () => ({
   status: 'active',
   createdAt: 100,
   updatedAt: 200,
-  limits: { maxMessagesPerMember: 6, maxMessageChars: 600 },
+  limits: { maxMessagesPerMember: 6, maxMessageChars: 8000 },
   members: [
     { name: 'planner', sessionId: 'sub_planner', role: 'Planner', status: 'completed', sentCount: 2, joinedAt: 110, updatedAt: 120 },
     { name: 'builder', sessionId: '', role: 'Builder', status: 'idle', sentCount: 0, joinedAt: 111, updatedAt: 121 }
@@ -9713,7 +9713,7 @@ test('OverviewExternalWorkers renders the shared task team strip with DAG progre
     status: 'active',
     createdAt: 100,
     updatedAt: 200,
-    limits: { maxMessagesPerMember: 6, maxMessageChars: 600 },
+    limits: { maxMessagesPerMember: 6, maxMessageChars: 8000 },
     summary: { totalTasks: 5, pending: 2, ready: 1, blocked: 1, inProgress: 1, completed: 1, failed: 1, memberCount: 2, runningMembers: 1, messageCount: 2, unreadCount: 1 },
     members: [
       { name: 'planner', sessionId: 'sub_planner', role: 'Planner', status: 'running', sentCount: 2, joinedAt: 110, updatedAt: 120 },
@@ -9915,6 +9915,13 @@ test('TeamBoardView disables delete while a member runs, and renders clean empty
   const errorTree = ui.renderTeamBoardView({ team: null, loading: false, error: 'Team service unavailable' });
   assert.equal(ui.collectText(ui.find(errorTree, 'agy-team-board-error')).trim(), 'Team service unavailable');
   assert.equal(ui.find(errorTree, 'agy-team-board-loading'), null);
+
+  // A team snapshot without limits falls back to the relaxed 64-per-member default.
+  const noLimits = teamBoardFixture();
+  delete noLimits.limits;
+  const noLimitsTree = ui.renderTeamBoardView({ team: noLimits });
+  assert.equal(ui.collectText(ui.find(noLimitsTree, 'agy-team-member-quota-planner')).trim(), '2/64');
+  assert.equal(ui.collectText(ui.find(noLimitsTree, 'agy-team-member-quota-builder')).trim(), '0/64');
 });
 
 test('SubagentWorkspaceView adds a Tasks board / Workers switch only when shared task teams exist', async () => {
@@ -9923,7 +9930,7 @@ test('SubagentWorkspaceView adds a Tasks board / Workers switch only when shared
     title: 'Release Train',
     goal: 'Ship it',
     status: 'active',
-    limits: { maxMessagesPerMember: 6, maxMessageChars: 600 },
+    limits: { maxMessagesPerMember: 6, maxMessageChars: 8000 },
     members: [],
     tasks: teamBoardFixture().tasks,
     recentMessages: teamBoardFixture().messages

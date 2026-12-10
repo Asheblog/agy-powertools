@@ -492,7 +492,7 @@ test('point-to-point mailbox delivers, marks unread, and rejects broadcast, self
       teamId: 'team_mail',
       title: 'Mail',
       tasks: [{ id: 't1', title: 'One' }, { id: 't2', title: 'Two' }],
-      limits: { maxMessagesPerMember: 2, maxMessageChars: 60 },
+      limits: { maxMessagesPerMember: 2, maxMessageChars: 80 },
       now: clock.now
     });
 
@@ -509,7 +509,7 @@ test('point-to-point mailbox delivers, marks unread, and rejects broadcast, self
     assert.equal(sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'beta', body: '   ', now: clock.now }).code, 'message-body-required');
     assert.equal(sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'bad name', to: 'beta', body: 'x', now: clock.now }).code, 'invalid-member-name');
     assert.equal(
-      sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'beta', body: 'x'.repeat(61), now: clock.now }).code,
+      sendTeamMessage({ dataDir, teamId: 'team_mail', from: 'alpha', to: 'beta', body: 'x'.repeat(81), now: clock.now }).code,
       'message-too-long'
     );
 
@@ -560,8 +560,111 @@ test('point-to-point mailbox delivers, marks unread, and rejects broadcast, self
     assert.equal(team.members.find(m => m.name === 'alpha').sentCount, 2);
     assert.equal(team.messages.length, 3);
     assert.ok(team.messages.length <= MAX_TEAM_MESSAGES);
+    // Custom tighter overrides stay clamped to the documented ceilings.
+    assert.deepEqual(team.limits, { maxMessagesPerMember: 2, maxMessageChars: 80 });
     assert.ok(MAX_MESSAGE_BODY_CHARS >= team.limits.maxMessageChars);
     assert.ok(MAX_MESSAGES_PER_MEMBER >= team.limits.maxMessagesPerMember);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('default mailbox caps allow full technical handoffs while still bounding runaway loops', () => {
+  const tmp = makeTempDir();
+  try {
+    const dataDir = join(tmp.dir, 'data');
+    const clock = makeClock();
+    // The published defaults are the DeepSeek Harness scale: 8000 / 64 / 512.
+    assert.equal(MAX_MESSAGE_BODY_CHARS, 8000);
+    assert.equal(MAX_MESSAGES_PER_MEMBER, 64);
+    assert.equal(MAX_TEAM_MESSAGES, 512);
+
+    const created = createTeam({
+      dataDir,
+      teamId: 'team_defaults',
+      title: 'Defaults',
+      tasks: [{ id: 't1', title: 'One' }],
+      now: clock.now
+    });
+    assert.equal(created.ok, true, created.error);
+    assert.deepEqual(created.team.limits, {
+      maxMessagesPerMember: MAX_MESSAGES_PER_MEMBER,
+      maxMessageChars: MAX_MESSAGE_BODY_CHARS
+    });
+
+    // A realistic JSON schema handoff must fit without any manual tuning.
+    const schemaHandoff = JSON.stringify({
+      type: 'object',
+      required: ['id', 'status'],
+      properties: {
+        id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' },
+        status: { enum: ['pending', 'ready', 'in_progress', 'completed', 'failed'] },
+        notes: { type: 'array', items: { type: 'string', maxLength: 400 } }
+      }
+    }, null, 2);
+    assert.ok(schemaHandoff.length > 200 && schemaHandoff.length < MAX_MESSAGE_BODY_CHARS);
+    const schemaSent = sendTeamMessage({
+      dataDir, teamId: 'team_defaults', from: 'alpha', to: 'beta', body: schemaHandoff, now: clock.now
+    });
+    assert.equal(schemaSent.ok, true, schemaSent.error);
+    assert.equal(schemaSent.message.body, schemaHandoff);
+
+    // A multi-file contract plus stack trace fits as well, right up to the cap.
+    const bigHandoff = `${'x'.repeat(MAX_MESSAGE_BODY_CHARS - 1)}y`;
+    assert.equal(bigHandoff.length, MAX_MESSAGE_BODY_CHARS);
+    assert.equal(
+      sendTeamMessage({ dataDir, teamId: 'team_defaults', from: 'alpha', to: 'beta', body: bigHandoff, now: clock.now }).ok,
+      true
+    );
+    const tooLong = sendTeamMessage({
+      dataDir, teamId: 'team_defaults', from: 'alpha', to: 'beta', body: 'z'.repeat(MAX_MESSAGE_BODY_CHARS + 1), now: clock.now
+    });
+    assert.equal(tooLong.ok, false);
+    assert.equal(tooLong.code, 'message-too-long');
+    assert.match(tooLong.error, new RegExp(String(MAX_MESSAGE_BODY_CHARS)));
+
+    // Explicit overrides stay clamped into the documented range instead of raising the ceiling.
+    const clamped = createTeam({
+      dataDir,
+      teamId: 'team_clamped',
+      title: 'Clamped',
+      tasks: [{ id: 't1', title: 'One' }],
+      limits: { maxMessagesPerMember: 999, maxMessageChars: 999_999 },
+      now: clock.now
+    });
+    assert.deepEqual(clamped.team.limits, {
+      maxMessagesPerMember: MAX_MESSAGES_PER_MEMBER,
+      maxMessageChars: MAX_MESSAGE_BODY_CHARS
+    });
+    const floored = createTeam({
+      dataDir,
+      teamId: 'team_floored',
+      title: 'Floored',
+      tasks: [{ id: 't1', title: 'One' }],
+      limits: { maxMessagesPerMember: 0, maxMessageChars: 1 },
+      now: clock.now
+    });
+    assert.deepEqual(floored.team.limits, { maxMessagesPerMember: 1, maxMessageChars: 40 });
+
+    // The per-team ceiling still bounds a runaway mailbox at exactly MAX_TEAM_MESSAGES.
+    const teamFile = teamFilePath(dataDir, 'team_clamped');
+    const seeded = JSON.parse(readFileSync(teamFile, 'utf8'));
+    seeded.messages = Array.from({ length: MAX_TEAM_MESSAGES - 1 }, (_, i) => ({
+      id: `msg_${i + 1}`, from: 'alpha', to: 'beta', taskId: '', body: `note ${i}`, createdAt: 1, readAt: null
+    }));
+    seeded.nextMessageSeq = MAX_TEAM_MESSAGES;
+    writeFileSync(teamFile, JSON.stringify(seeded), 'utf8');
+    const lastAllowed = sendTeamMessage({
+      dataDir, teamId: 'team_clamped', from: 'alpha', to: 'beta', body: 'still allowed', now: clock.now
+    });
+    assert.equal(lastAllowed.ok, true, lastAllowed.error);
+    assert.equal(lastAllowed.summary.messageCount, MAX_TEAM_MESSAGES);
+    const capped = sendTeamMessage({
+      dataDir, teamId: 'team_clamped', from: 'alpha', to: 'beta', body: 'over the team cap', now: clock.now
+    });
+    assert.equal(capped.ok, false);
+    assert.equal(capped.code, 'team-message-limit');
+    assert.match(capped.error, new RegExp(String(MAX_TEAM_MESSAGES)));
   } finally {
     tmp.clean();
   }
@@ -718,20 +821,28 @@ test('member registration, team listing, and deletion behave like the UI expects
     assert.deepEqual(listTeams({ dataDir, conversationId: 'conv-zzz' }).teams, []);
     assert.equal(listTeams({ dataDir, limit: 1 }).teams.length, 1);
 
-    // Per-member message budget caps the mailbox (default 12 per member).
-    for (let i = 0; i < 25; i++) {
-      sendTeamMessage({
+    // The default per-member budget is MAX_MESSAGES_PER_MEMBER messages per sender.
+    for (let i = 0; i < MAX_MESSAGES_PER_MEMBER; i++) {
+      const sent = sendTeamMessage({
         dataDir, teamId: 'team_two', from: 'alpha', to: 'beta', body: `note ${i}`, now: clock.now
       });
+      assert.equal(sent.ok, true, sent.error);
     }
+    const overMemberBudget = sendTeamMessage({
+      dataDir, teamId: 'team_two', from: 'alpha', to: 'beta', body: 'one too many', now: clock.now
+    });
+    assert.equal(overMemberBudget.ok, false);
+    assert.equal(overMemberBudget.code, 'member-message-limit');
     // A different sender still has its own budget, so recentMessages stays bounded.
-    for (let i = 0; i < 25; i++) {
-      sendTeamMessage({
+    for (let i = 0; i < MAX_MESSAGES_PER_MEMBER; i++) {
+      const sent = sendTeamMessage({
         dataDir, teamId: 'team_two', from: 'gamma', to: 'beta', body: `more ${i}`, now: clock.now
       });
+      assert.equal(sent.ok, true, sent.error);
     }
     const scoped = listTeams({ dataDir, conversationId: 'conv-b' }).teams[0];
     assert.equal(scoped.summary.messageCount, MAX_MESSAGES_PER_MEMBER * 2);
+    assert.ok(scoped.summary.messageCount <= MAX_TEAM_MESSAGES);
     assert.equal(scoped.recentMessages.length, 20);
     assert.equal(scoped.recentMessages.at(-1).body, `more ${MAX_MESSAGES_PER_MEMBER - 1}`);
 
