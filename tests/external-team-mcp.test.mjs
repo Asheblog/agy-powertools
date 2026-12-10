@@ -688,6 +688,49 @@ test('the MCP server registers auto-woken workers in backgroundJobs and reopens 
     'completed'
   );
 
-  // Shutdown aborts any auto-woken job that is still running.
   await mcp.shutdown({ abortActive: true, graceMs: 0, settleTimeoutMs: 100 });
+});
+
+test('MCP shutdown aborts active and late auto-woken workers', { timeout: 5000 }, async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const cwd = join(dataDir, 'ws');
+  mkdirSync(cwd);
+  let hold = false;
+  let entered;
+  const running = new Promise(resolve => { entered = resolve; });
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async ({ signal }) => {
+      if (hold) {
+        entered();
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 700);
+          const abort = () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+          };
+          if (signal.aborted) abort();
+          else signal.addEventListener('abort', abort, { once: true });
+        });
+      }
+      return { ok: true, text: 'Done.', toolCalls: [] };
+    }
+  });
+  const { teamId } = service.createTeam({ cwd, title: 'Shutdown', tasks: [{ id: 'work', title: 'Work' }] });
+  const first = await service.runWorker({ prompt: 'Work.', cwd, teamId, memberName: 'first' });
+  const second = await service.runWorker({ prompt: 'Work.', cwd, teamId, memberName: 'second' });
+  assert.ok(first.ok && second.ok);
+  const mcp = createExternalAgentMcpServer({ dataDir, service, env: {} });
+  hold = true;
+  assert.equal(service.sendTeamMessage({ teamId, from: 'reviewer', to: 'first', body: 'Recheck.' }).recipientWoken, true);
+  await running;
+  const closing = mcp.shutdown({ abortActive: true, graceMs: 20 });
+  service.sendTeamMessage({ teamId, from: 'reviewer', to: 'second', body: 'Recheck too.' });
+  const firstJob = mcp.backgroundJobs.get(first.sessionId);
+  const secondJob = mcp.backgroundJobs.get(second.sessionId);
+  await closing;
+  assert.equal((await firstJob.promise).status, 'aborted');
+  assert.equal((await secondJob.promise).status, 'aborted');
 });

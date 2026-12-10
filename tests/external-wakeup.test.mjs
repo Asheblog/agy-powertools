@@ -1602,3 +1602,129 @@ test('reopenArmedBatchMember moves a finished session back to pending on armed b
   assert.deepEqual(reopenArmedBatchMember({ dataDir, sessionId: '../nope' }).reopenedBatchIds, []);
   assert.deepEqual(reopenArmedBatchMember({ dataDir, sessionId: 'ext_absent' }).reopenedBatchIds, []);
 });
+
+test('reopenArmedBatchMember moves only the new run to pending and keeps finished runs recorded', t => {
+  const tmp = makeTempDir('agy-wakeup-reopen-run-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const woken = 'ext_rerun';
+  const peer = 'ext_peer';
+
+  createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_rerun',
+    members: [{ sessionId: woken, runId: 'run_old' }, { sessionId: peer, runId: 'run_peer' }],
+    until: 'all',
+    ownerConversationId: 'conv-owner',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  recordBatchMemberResult({
+    dataDir, batchId: 'batch_rerun', member: { sessionId: woken }, status: 'completed', runId: 'run_old'
+  });
+  recordBatchMemberResult({
+    dataDir, batchId: 'batch_rerun', member: { sessionId: peer }, status: 'completed', runId: 'run_peer'
+  });
+
+  // The finished run is pinned on the member record, so reopening must retarget
+  // that member's pin to the new run instead of leaving the stale runId behind.
+  reopenArmedBatchMember({ dataDir, sessionId: woken, runId: 'run_new' });
+  const reopened = readBatch({ dataDir, batchId: 'batch_rerun' });
+  assert.equal(reopened.members.find(m => m.sessionId === woken).runId, 'run_new');
+  assert.equal(reopened.memberRunIds[woken], 'run_new');
+  // The peer's terminal result is still a real result for the batch.
+  assert.deepEqual(reopened.ready.map(entry => entry.sessionId), [peer]);
+  assert.equal(reopened.pendingCount, 1);
+
+  const stillWaiting = evaluateBatchWakeup({
+    dataDir,
+    batchId: 'batch_rerun',
+    memberStatuses: {
+      [woken]: { sessionId: woken, status: 'running', runId: 'run_new' },
+      [peer]: { sessionId: peer, status: 'completed', runId: 'run_peer' }
+    }
+  });
+  assert.equal(stillWaiting.shouldDispatch, false);
+  assert.equal(stillWaiting.reason, 'condition-not-met');
+
+  const finished = evaluateBatchWakeup({
+    dataDir,
+    batchId: 'batch_rerun',
+    memberStatuses: {
+      [woken]: { sessionId: woken, status: 'completed', runId: 'run_new' },
+      [peer]: { sessionId: peer, status: 'completed', runId: 'run_peer' }
+    }
+  });
+  assert.equal(finished.shouldDispatch, true);
+  assert.deepEqual(finished.ready.map(entry => entry.sessionId).sort(), [woken, peer].sort());
+});
+
+test('reopenArmedBatchMember without a new run refuses to fake a reopen that would still dispatch', t => {
+  const tmp = makeTempDir('agy-wakeup-reopen-need-run-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const woken = 'ext_needs_run';
+
+  createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_needs_run',
+    members: [{ sessionId: woken, runId: 'run_done' }],
+    until: 'all',
+    ownerConversationId: 'conv-owner',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  recordBatchMemberResult({
+    dataDir, batchId: 'batch_needs_run', member: { sessionId: woken }, status: 'completed', runId: 'run_done'
+  });
+
+  // Dropping the ready entry without pinning the new run leaves the old terminal
+  // status matching the old pin, so the batch would fire for a member that is
+  // supposedly running again. The call must report that it cannot reopen.
+  const rejected = reopenArmedBatchMember({ dataDir, sessionId: woken });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'run-id-required');
+  assert.deepEqual(rejected.reopenedBatchIds, []);
+  const untouched = readBatch({ dataDir, batchId: 'batch_needs_run' });
+  assert.deepEqual(untouched.ready.map(entry => entry.sessionId), [woken]);
+});
+
+test('reopenArmedBatchMember keeps the successful batches and reports partial failures', t => {
+  const tmp = makeTempDir('agy-wakeup-reopen-partial-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const woken = 'ext_partial';
+
+  for (const batchId of ['batch_ok', 'batch_locked']) {
+    createOrUpdateBatch({
+      dataDir,
+      batchId,
+      members: [{ sessionId: woken, runId: 'run_old' }],
+      until: 'all',
+      ownerConversationId: 'conv-owner',
+      ownerVerified: true,
+      notifyOnComplete: true
+    });
+    recordBatchMemberResult({
+      dataDir, batchId, member: { sessionId: woken }, status: 'completed', runId: 'run_old'
+    });
+  }
+  // Another writer holds this batch: it must be reported, not silently skipped.
+  writeFileSync(join(tmp.dir, 'data', 'external-wakeup', 'batches', 'batch_locked.json.lock'), '', 'utf8');
+
+  const result = reopenArmedBatchMember({ dataDir, sessionId: woken, runId: 'run_new' });
+  // The success is preserved even though another batch could not be reopened.
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'batch-reopen-partial');
+  assert.deepEqual(result.reopenedBatchIds, ['batch_ok']);
+  assert.equal(result.failures.length, 1);
+  assert.equal(result.failures[0].batchId, 'batch_locked');
+  assert.equal(result.failures[0].code, 'batch-lock-busy');
+
+  const okBatch = readBatch({ dataDir, batchId: 'batch_ok' });
+  assert.deepEqual(okBatch.ready, []);
+  assert.equal(okBatch.memberRunIds[woken], 'run_new');
+  const lockedBatch = readBatch({ dataDir, batchId: 'batch_locked' });
+  assert.deepEqual(lockedBatch.ready.map(entry => entry.sessionId), [woken]);
+  assert.equal(lockedBatch.memberRunIds, undefined);
+});

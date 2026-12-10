@@ -833,6 +833,7 @@ export function createExternalAgentMcpServer({
   const ownedBatchIds = new Set();
   const inFlightWakes = new Set();
   let shuttingDown = false;
+  let abortOnShutdown = false;
 
   const writeMessage = typeof writeMessageFn === 'function'
     ? writeMessageFn
@@ -1027,11 +1028,11 @@ export function createExternalAgentMcpServer({
    */
   function handleAutoWokenWorker({ sessionId, runId, role, teamId, memberName, parentConversationId, promise } = {}) {
     const sid = normalizeSafeSessionId(sessionId);
-    if (!sid) return null;
     const cleanRunId = normalizeSafeSessionId(runId);
+    if (!sid || !cleanRunId) return null;
     const job = {
       sessionId: sid,
-      runId: cleanRunId || allocateRunId(),
+      runId: cleanRunId,
       serviceRunId: cleanRunId,
       parentConversationId: normalizeConversationId(parentConversationId || ''),
       ownerVerified: false,
@@ -1060,12 +1061,18 @@ export function createExternalAgentMcpServer({
     backgroundJobs.delete(sid);
     backgroundJobs.set(sid, job);
 
-    // Put the session back into the pending set of every armed parent batch
-    // BEFORE the worker runs, so an `until: "all"` wake cannot fire while this
-    // teammate is still working.
-    try {
-      reopenArmedBatchMember({ dataDir, sessionId: sid, runId: job.runId, now });
-    } catch {}
+    if (shuttingDown) {
+      // Shutdown already took its job snapshot. Stop this late resume here.
+      if (abortOnShutdown) abortBackgroundJob(job);
+      try { suppressBatchesForShutdown({ dataDir, sessionIds: [sid], now }); } catch {}
+    } else {
+      try {
+        const reopened = reopenArmedBatchMember({ dataDir, sessionId: sid, runId: job.runId, now });
+        if (!reopened.ok) appendMcpErrorLog(dataDir, 'auto-wake-batch-reopen', reopened, { now });
+      } catch (err) {
+        appendMcpErrorLog(dataDir, 'auto-wake-batch-reopen', err, { now });
+      }
+    }
 
     const recordTerminalOutcome = status => {
       const cleanStatus = typeof status === 'string' && status ? status : 'completed';
@@ -1087,10 +1094,6 @@ export function createExternalAgentMcpServer({
 
     const settled = Promise.resolve(promise).then(
       res => {
-        if (res?.runId) {
-          job.serviceRunId = res.runId;
-          if (!job.yielded) job.runId = res.runId;
-        }
         job.done = true;
         job.finishedAt = now();
         job.result = attachRunId(res, job.runId) || {
@@ -1099,9 +1102,7 @@ export function createExternalAgentMcpServer({
           status: 'failed',
           error: 'Auto-woken worker produced no result'
         };
-        if (res && typeof res === 'object') {
-          recordTerminalOutcome(job.result.status || (job.result.ok === true ? 'completed' : 'failed'));
-        }
+        recordTerminalOutcome(job.result.status || (job.result.ok === true ? 'completed' : 'failed'));
         pruneBackgroundJobs();
         return job.result;
       },
@@ -2476,8 +2477,15 @@ export function createExternalAgentMcpServer({
     sendError(id, -32601, `Method not found: ${method}`);
   }
 
+  function abortBackgroundJob(job) {
+    job.controller?.abort(new Error('Server shutting down'));
+    // Auto-woken jobs use the service's live controller, not job.controller.
+    try { service.abortWorker?.({ sessionId: job.sessionId }); } catch {}
+  }
+
   async function shutdown({ abortActive = true, graceMs = 150, settleTimeoutMs = 500 } = {}) {
     shuttingDown = true;
+    abortOnShutdown = abortActive;
     try {
       suppressBatchesForShutdown({
         dataDir,
@@ -2501,13 +2509,8 @@ export function createExternalAgentMcpServer({
     const remaining = activeJobs.filter(j => !j.done);
     if (!remaining.length) return;
 
-    if (abortActive && typeof service.abortWorker === 'function') {
-      for (const job of remaining) {
-        // Auto-woken workers carry their own controller: abort it directly so the
-        // resume stops even if the service has no live controller for it yet.
-        try { job.controller?.abort?.(new Error('Server shutting down')); } catch {}
-        try { service.abortWorker({ sessionId: job.sessionId }); } catch {}
-      }
+    if (abortActive) {
+      for (const job of remaining) abortBackgroundJob(job);
       await settleWithin(Promise.allSettled(remaining.map(j => j.promise)), settleTimeoutMs);
     }
   }

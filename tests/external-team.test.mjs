@@ -1592,6 +1592,8 @@ test('a stopped backend-eng is auto-woken by team_send_message, reads [Team Inbo
         }
         // Woken run: anchor on its own turn counter, never on the replayed history.
         backendWakeTurns += 1;
+        assert.equal(callOpts.tools.some(tool => tool.function?.name === 'ask_parent' || tool.name === 'ask_parent'), false,
+          'the recipient must not get a parent callback from another conversation');
         if (backendWakeTurns === 1) {
           return { ok: true, text: 'Applying the reported fix.', toolCalls: [{ id: 'w3', name: 'write_file', arguments: { path: 'a.mjs', content: 'export const name = 1;\n' } }] };
         }
@@ -1630,7 +1632,8 @@ test('a stopped backend-eng is auto-woken by team_send_message, reads [Team Inbo
     cwd: ws,
     permission: 'workspace-write',
     teamId: 'team_wake',
-    memberName: 'backend-eng'
+    memberName: 'backend-eng',
+    parentConversationId: 'conv-backend'
   });
   assert.equal(backend.ok, true, backend.error);
   assert.equal(backend.memberName, 'backend-eng');
@@ -1646,7 +1649,9 @@ test('a stopped backend-eng is auto-woken by team_send_message, reads [Team Inbo
     cwd: ws,
     permission: 'workspace-write',
     teamId: 'team_wake',
-    memberName: 'verifier'
+    memberName: 'verifier',
+    parentConversationId: 'conv-verifier',
+    onParentQuestion: () => assert.fail('the verifier parent must not receive backend questions')
   });
   assert.equal(verifier.ok, true, verifier.error);
   assert.equal(verifier.memberName, 'verifier');
@@ -1678,7 +1683,9 @@ test('a stopped backend-eng is auto-woken by team_send_message, reads [Team Inbo
   assert.equal(wakeEvent.memberName, 'backend-eng');
   assert.equal(wakeEvent.role, 'Backend Engineer');
   assert.equal(wakeEvent.runId, sendResult.recipientRunId);
-  await wakeEvent.promise;
+  const wakeResult = await wakeEvent.promise;
+  assert.equal(wakeResult.ok, true, wakeResult.error);
+  assert.equal(wakeResult.runId, wakeEvent.runId);
 
   // The stopped teammate cold-resumed in place and saw the full message.
   assert.equal(backendWoken, true, 'backend-eng must be auto-woken for the defect report');
@@ -1995,6 +2002,16 @@ test('auto-wake guards: wakeIfStopped false, user aborts, and the per-member wak
   assert.equal(getTeam({ dataDir, teamId: 'team_guards' }).team.members.find(m => m.name === 'gamma').autoWakeCount, 0);
   rmSync(join(abortMarkerDir, gamma.sessionId), { force: true });
 
+  // An abort before the provider starts can leave the last transcript completed.
+  const stopped = await service.continueWorker({
+    sessionId: gamma.sessionId, prompt: 'Resume gamma.', signal: AbortSignal.abort()
+  });
+  assert.equal(stopped.status, 'aborted');
+  const afterAbort = service.sendTeamMessage({
+    teamId: 'team_guards', from: 'alpha', to: 'gamma', body: 'Please run again.'
+  });
+  assert.equal(afterAbort.recipientWakeReason, 'aborted');
+
   // 3. The 5th auto-wake hits the cap of MAX_AUTO_WAKES_PER_MEMBER (4).
   const wokenReasons = [];
   for (let i = 1; i <= MAX_AUTO_WAKES_PER_MEMBER + 1; i++) {
@@ -2009,6 +2026,14 @@ test('auto-wake guards: wakeIfStopped false, user aborts, and the per-member wak
     if (i <= MAX_AUTO_WAKES_PER_MEMBER) {
       assert.equal(sent.recipientWoken, true, `wake ${i} must succeed: ${sent.recipientWakeReason}`);
       assert.equal(sent.recipientSessionId, beta.sessionId);
+      if (i === 1) {
+        const repeated = service.sendTeamMessage({
+          teamId: 'team_guards', from: 'alpha', to: 'beta', body: 'More evidence for the same defect.'
+        });
+        assert.equal(repeated.ok, true);
+        assert.equal(repeated.recipientWakeReason, 'already-running');
+        assert.equal(wakeEvents.length, 1);
+      }
       await wakeEvents.at(-1)?.promise;
     }
   }
@@ -2052,4 +2077,45 @@ test('auto-wake guards: wakeIfStopped false, user aborts, and the per-member wak
   assert.equal(unjoined.recipient, null);
   assert.equal(unjoined.recipientWoken, false);
   assert.equal(unjoined.recipientWakeReason, 'no-recipient-session');
+});
+
+test('a rejected cold resume delivers the message without spending a wake or reopening tasks', async t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-autowake-rejected-');
+  t.after(clean);
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true, externalSubagents: true, externalWorkerTarget: 'prov_team::gpt-team'
+  }), 'utf8');
+  createTeam({
+    dataDir, teamId: 'original', title: 'Original team', cwd: dataDir,
+    tasks: [{ id: 'work', title: 'Original work' }]
+  });
+  createTeam({
+    dataDir, teamId: 'other', title: 'Other team', cwd: dataDir,
+    tasks: [{ id: 'verify', title: 'Verify', assignedTo: 'recipient' }]
+  });
+  const wakeEvents = [];
+  const service = createExternalAgentService({
+    dataDir, providerStore: makeProviderStore(),
+    onAutoWokenWorker: event => wakeEvents.push(event),
+    completeAgentTurnFn: async () => ({ ok: true, text: 'Done.', toolCalls: [] })
+  });
+  const run = await service.runWorker({
+    prompt: 'Check the original team.', cwd: dataDir, teamId: 'original', memberName: 'recipient'
+  });
+  assert.equal(run.ok, true, run.error);
+  const member = { dataDir, teamId: 'other', memberName: 'recipient', sessionId: run.sessionId };
+  assert.equal(registerTeamMember({ ...member, status: 'idle' }).ok, true);
+  assert.equal(claimTeamTask({ ...member, taskId: 'verify' }).ok, true);
+  assert.equal(failTeamTask({ ...member, taskId: 'verify', error: 'Verification failed' }).ok, true);
+
+  const sent = service.sendTeamMessage({
+    dataDir, teamId: 'other', from: 'sender', to: 'recipient', body: 'Please verify again.'
+  });
+  assert.equal(sent.ok, true);
+  assert.equal(sent.recipientWoken, false);
+  assert.equal(wakeEvents.length, 0);
+  const { team } = getTeam({ dataDir, teamId: 'other' });
+  assert.equal(team.messages.length, 1);
+  assert.equal(team.members.find(entry => entry.name === 'recipient').autoWakeCount, 0);
+  assert.equal(team.tasks[0].status, 'failed');
 });
