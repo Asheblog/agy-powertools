@@ -893,6 +893,7 @@ test('two Direct-API workers collaborate end to end through the board and mailbo
   const turnLog = [];
   const betaInboxTurns = [];
   let betaWaitReason = '';
+  const handoff = 'a.mjs exports name; you own b.mjs now\n'.padEnd(7999, 'x') + '!';
 
   const service = createExternalAgentService({
     dataDir,
@@ -922,7 +923,7 @@ test('two Direct-API workers collaborate end to end through the board and mailbo
             text: 'Finishing t1 and handing off.',
             toolCalls: [
               { id: 'a2', name: 'team_complete_task', arguments: { taskId: 't1', resultSummary: 'Wrote a.mjs; node --test a (pass)' } },
-              { id: 'a3', name: 'team_send_message', arguments: { to: 'beta', taskId: 't1', body: 'a.mjs exports name; you own b.mjs now' } }
+              { id: 'a3', name: 'team_send_message', arguments: { to: 'beta', taskId: 't1', body: handoff } }
             ]
           };
         }
@@ -981,8 +982,7 @@ test('two Direct-API workers collaborate end to end through the board and mailbo
 
   assert.equal(betaWaitReason, 'inbox');
   assert.equal(betaInboxTurns.length, 1);
-  assert.match(betaInboxTurns[0], /\[Team Inbox for beta\]/);
-  assert.match(betaInboxTurns[0], /from alpha \[t1\]: a\.mjs exports name/);
+  assert.equal(betaInboxTurns[0], '[Team Inbox for beta]\n- from alpha [t1]: ' + handoff);
 
   const team = getTeam({ dataDir, teamId: 'team_e2e' });
   assert.equal(team.ok, true);
