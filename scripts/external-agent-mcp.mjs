@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +42,7 @@ import {
   supersedeAutoSingleBatches,
   suppressBatchesForShutdown
 } from '../lib/external-wakeup.mjs';
+import { atomicWriteFile } from '../lib/atomic-fs.mjs';
 import { MAX_STEER_MESSAGE_CHARS } from '../lib/external-steering.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -70,6 +71,42 @@ function resolveDataDir() {
   const fromEnv = (process.env.PLUGIN_DATA || process.env.AGY_POWERTOOLS_DATA_DIR || '').trim();
   if (fromEnv) return fromEnv;
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+}
+
+export const MCP_ERROR_LOG_MAX_BYTES = 256 * 1024;
+
+/**
+ * Best-effort crash journal for the MCP host. A host that dies silently takes every
+ * running worker down with it, so transport and handler faults are recorded here
+ * instead of being printed into the JSON-RPC stdout stream.
+ */
+export function appendMcpErrorLog(dataDir, kind, err, { now = Date.now } = {}) {
+  if (!dataDir) return false;
+  try {
+    const dir = join(dataDir, 'external-workers');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const logPath = join(dir, 'mcp-error.log');
+    const detail = (() => {
+      if (err instanceof Error) {
+        const stack = typeof err.stack === 'string' && err.stack.trim() ? `\n${err.stack.trim()}` : '';
+        return `${err.code ? `[${err.code}] ` : ''}${err.message || String(err)}${stack}`;
+      }
+      if (typeof err === 'string') return err;
+      try { return JSON.stringify(err); } catch { return String(err); }
+    })();
+    const line = `${new Date(Number(now) || Date.now()).toISOString()} ${String(kind || 'error').slice(0, 64)} ${String(detail).slice(0, 4000)}\n`;
+    let existing = '';
+    try { existing = readFileSync(logPath, 'utf8'); } catch {}
+    let next = existing + line;
+    if (next.length > MCP_ERROR_LOG_MAX_BYTES) {
+      // Keep the tail half so the newest crash reason always survives the cap.
+      next = next.slice(next.length - Math.floor(MCP_ERROR_LOG_MAX_BYTES / 2));
+    }
+    atomicWriteFile(logPath, next, { encoding: 'utf8', mode: 0o600, dirMode: 0o700 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeWaitMs(raw, asyncRequested) {
@@ -466,7 +503,7 @@ export const TOOLS = [
   },
   {
     name: 'external_team_status',
-    description: 'Inspect or delete a Shared Task Team. With no arguments it lists recent teams with compact UI ready summaries. Pass teamId for a single team (annotated ready and blockedByFailed flags, members, mailbox), conversationId to filter by owning conversation, or action: "delete" with teamId to remove the team record.',
+    description: 'Inspect, recover, or delete a Shared Task Team. With no arguments it lists recent teams with compact UI ready summaries. Pass teamId for a single team (annotated ready and blockedByFailed flags, members, mailbox), conversationId to filter by owning conversation, action: "reopen" with teamId to reopen failed tasks after a crashed worker, or action: "delete" with teamId to remove the team record.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -484,8 +521,13 @@ export const TOOLS = [
         },
         action: {
           type: 'string',
-          enum: ['status', 'delete'],
-          description: '"status" (default) inspects a team or lists teams; "delete" removes the team record.'
+          enum: ['status', 'reopen', 'delete'],
+          description: '"status" (default) inspects a team or lists teams; "reopen" reopens failed tasks so a crashed or resumed worker can reclaim them; "delete" removes the team record.'
+        },
+        taskIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional task IDs to reopen when action is "reopen" (defaults to reopening all failed tasks).'
         }
       },
       additionalProperties: false
@@ -2005,9 +2047,30 @@ export function createExternalAgentMcpServer({
   }
 
   function handleExternalTeamStatus(args) {
-    const action = typeof args.action === 'string' ? args.action.trim() : 'status';
-    if (action !== 'status' && action !== 'delete') {
-      return { ok: false, code: 'invalid-action', error: 'action must be "status" or "delete"' };
+    const action = typeof args.action === 'string' && args.action.trim() ? args.action.trim() : 'status';
+    if (action !== 'status' && action !== 'reopen' && action !== 'delete') {
+      return { ok: false, code: 'invalid-action', error: 'action must be "status", "reopen", or "delete"' };
+    }
+    if (action === 'reopen') {
+      const reopenTeamId = typeof args.teamId === 'string' ? args.teamId.trim() : '';
+      if (!reopenTeamId) return { ok: false, code: 'team-id-required', error: 'teamId is required when action is "reopen"' };
+      if (typeof service.reopenTeamTasks !== 'function') {
+        return { ok: false, code: 'team-unavailable', error: 'Shared task teams are not available in this server build.' };
+      }
+      const requestedTaskIds = Array.isArray(args.taskIds) ? args.taskIds : [];
+      const reopened = service.reopenTeamTasks({
+        teamId: reopenTeamId,
+        taskIds: requestedTaskIds,
+        allFailed: requestedTaskIds.length === 0
+      });
+      if (reopened?.ok === false) return reopened;
+      const reopenedCount = Array.isArray(reopened?.reopenedTaskIds) ? reopened.reopenedTaskIds.length : 0;
+      return {
+        ...reopened,
+        message: reopenedCount
+          ? `Reopened ${reopenedCount} task(s) in team ${reopened.teamId}. Relaunch or continue the members that own them with external_worker_run({ sessionId, prompt, cwd }) or external_worker_run({ teamId: "${reopened.teamId}", memberName, prompt, cwd, async: true }).`
+          : `No failed task needed reopening in team ${reopened.teamId}.`
+      };
     }
     if (action === 'delete') {
       if (typeof service.deleteTeam !== 'function') {
@@ -2354,8 +2417,9 @@ async function settleWithin(promise, timeoutMs) {
 }
 
 function startStdioServer() {
+  const serverDataDir = resolveDataDir();
   const server = createExternalAgentMcpServer({
-    dataDir: resolveDataDir()
+    dataDir: serverDataDir
   });
 
   const inFlightDispatches = new Set();
@@ -2386,11 +2450,38 @@ function startStdioServer() {
       } catch {}
       await settleWithin(Promise.allSettled([...inFlightDispatches]), 2000);
       await settleWithin(new Promise(resolvePromise => process.stdout.write('', resolvePromise)), 500);
-    })().finally(() => process.exit(0));
+    })().finally(() => {
+      process.removeListener('unhandledRejection', onUnhandledRejection);
+      process.removeListener('uncaughtException', onUncaughtException);
+      process.exit(0);
+    });
     return shutdownTask;
   };
 
-  process.stdout.on('error', () => {});
+  // A closed pipe must never crash the host: losing the JSON-RPC stream is not a
+  // reason to kill every background worker this process is babysitting.
+  process.stdout.on('error', err => {
+    appendMcpErrorLog(serverDataDir, 'stdout', err);
+  });
+  process.stderr.on('error', () => {});
+
+  const onUnhandledRejection = reason => {
+    appendMcpErrorLog(serverDataDir, 'unhandledRejection', reason);
+  };
+  const onUncaughtException = err => {
+    appendMcpErrorLog(serverDataDir, 'uncaughtException', err);
+    const code = err?.code;
+    // Transport and IPC shutdown noise is recoverable: keep the workers alive.
+    if (code === 'EPIPE' || code === 'ERR_IPC_CHANNEL_CLOSED' || code === 'ERR_STREAM_DESTROYED') return;
+    if (code === 'ECONNRESET' || code === 'ERR_STREAM_WRITE_AFTER_END') return;
+    // Anything else is unrecoverable: finish cleanly so workers are not orphaned by
+    // a half-dead host and the next launch starts from a reconciled state.
+    process.removeListener('unhandledRejection', onUnhandledRejection);
+    process.removeListener('uncaughtException', onUncaughtException);
+    finishStdioShutdown().catch(() => {});
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+  process.on('uncaughtException', onUncaughtException);
 
   let buffer = '';
   process.stdin.setEncoding('utf8');

@@ -481,6 +481,7 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     getExternalTeamDetail: teamId => (hooks.getExternalTeamDetail ? hooks.getExternalTeamDetail(teamId) : Promise.resolve({ ok: false, code: 'team-not-found', error: 'Team not found' })),
     deleteExternalTeam: teamId => (hooks.deleteExternalTeam ? hooks.deleteExternalTeam(teamId) : Promise.resolve({ ok: true, teamId, deleted: true })),
     steerExternalWorker: (sessionId, message, replyTo = '') => (hooks.steerExternalWorker ? hooks.steerExternalWorker(sessionId, message, replyTo) : Promise.resolve({ ok: true, sessionId, queued: true, messageId: 'msg_stub', resolvedQuestionId: replyTo || '', pendingSteeringCount: 1, message })),
+    reopenExternalTeamTasks: hooks.reopenExternalTeamTasks ? (teamId, taskIds) => hooks.reopenExternalTeamTasks(teamId, taskIds) : undefined,
     openExternalSubagent: (id, o) => hooks.openExternalSubagent?.(id, o),
     closeExternalSubagent: () => hooks.closeExternalSubagent?.(),
     expandExternalSubagentFullscreen: hooks.expandExternalSubagentFullscreen ? id => hooks.expandExternalSubagentFullscreen(id) : undefined,
@@ -10188,4 +10189,157 @@ test('OverviewExternalWorkers marks rows with a pendingQuestion using a compact 
   const enPill = enUi.find(enUi.find(enTree, 'agy-external-worker-row-sub_waiting'), 'agy-external-worker-waiting-pill');
   assert.equal(enUi.collectText(enPill), 'Waiting for reply');
   assert.equal(/[\u4e00-\u9fff]/.test(enUi.collectText(enTree)), false);
+});
+
+test('TeamBoardView renders agy-team-reopen-btn only while failed tasks remain and reports clicks through onReopenFailed', () => {
+  const reopened = [];
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' });
+  const tree = ui.renderTeamBoardView({ team: teamBoardFixture(), onReopenFailed: teamId => reopened.push(teamId) });
+  const header = ui.find(tree, 'agy-team-board-header');
+  assert.ok(header);
+
+  // The fixture carries one failed task (t5), so the secondary reopen action must render inside the header.
+  const reopenBtn = ui.find(header, 'agy-team-reopen-btn');
+  assert.ok(reopenBtn, 'failed tasks must surface the reopen action in the team board header');
+  assert.equal(ui.collectText(reopenBtn).trim(), '重开失败任务');
+  assert.equal(reopenBtn.props.disabled, false);
+  assert.equal(reopenBtn.props['aria-label'], '重开失败任务');
+  reopenBtn.props.onClick();
+  assert.deepEqual(reopened, ['team_alpha']);
+
+  // English copy stays clean and carries no CJK or forbidden separator dots.
+  const enUi = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'en' });
+  const enTree = enUi.renderTeamBoardView({ team: teamBoardFixture(), onReopenFailed: () => {} });
+  const enBtn = enUi.find(enUi.find(enTree, 'agy-team-board-header'), 'agy-team-reopen-btn');
+  assert.ok(enBtn);
+  assert.equal(enUi.collectText(enBtn).trim(), 'Reopen failed tasks');
+  assert.equal(/[\u4e00-\u9fff]/.test(enUi.collectText(enBtn)), false);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree) + enUi.collectText(enTree)), false);
+
+  // The reopen button disables itself while a reopen request is in flight and never double-fires.
+  const busyClicks = [];
+  const busyTree = ui.renderTeamBoardView({
+    team: teamBoardFixture(),
+    reopening: true,
+    onReopenFailed: teamId => busyClicks.push(teamId)
+  });
+  const busyBtn = ui.find(ui.find(busyTree, 'agy-team-board-header'), 'agy-team-reopen-btn');
+  assert.equal(busyBtn.props.disabled, true);
+  assert.equal(busyBtn.props['aria-busy'], true);
+  busyBtn.props.onClick();
+  assert.deepEqual(busyClicks, [], 'a disabled reopen button must not fire onReopenFailed');
+
+  // No failed tasks -> no reopen action, even with a live handler.
+  const healthy = teamBoardFixture();
+  healthy.tasks = healthy.tasks.filter(task => task.status !== 'failed');
+  healthy.summary = { totalTasks: 4, pending: 2, ready: 1, blocked: 1, inProgress: 1, completed: 1, failed: 0, memberCount: 2, runningMembers: 0, messageCount: 2, unreadCount: 1 };
+  const healthyTree = ui.renderTeamBoardView({ team: healthy, onReopenFailed: () => { throw new Error('healthy teams must never reopen'); } });
+  assert.equal(ui.find(healthyTree, 'agy-team-reopen-btn'), null);
+
+  // A snapshot with only worker-side task data still detects failures from the task list itself.
+  const noSummary = teamBoardFixture();
+  delete noSummary.summary;
+  const noSummaryTree = ui.renderTeamBoardView({ team: noSummary, onReopenFailed: () => {} });
+  assert.ok(ui.find(noSummaryTree, 'agy-team-reopen-btn'), 'failed tasks must be detected without a summary snapshot');
+  const cleanList = teamBoardFixture();
+  delete cleanList.summary;
+  cleanList.tasks = cleanList.tasks.filter(task => task.status !== 'failed');
+  assert.equal(ui.find(ui.renderTeamBoardView({ team: cleanList, onReopenFailed: () => {} }), 'agy-team-reopen-btn'), null);
+
+  // A summary-reported failure count alone is enough to offer the action.
+  const summaryOnly = teamBoardFixture();
+  summaryOnly.tasks = summaryOnly.tasks.filter(task => task.status !== 'failed');
+  summaryOnly.summary = { totalTasks: 4, pending: 2, ready: 1, blocked: 1, inProgress: 1, completed: 1, failed: 1, memberCount: 2, runningMembers: 0, messageCount: 2, unreadCount: 1 };
+  assert.ok(ui.find(ui.renderTeamBoardView({ team: summaryOnly, onReopenFailed: () => {} }), 'agy-team-reopen-btn'));
+
+  // Without an onReopenFailed prop (older hosts) the action must stay hidden.
+  assert.equal(ui.find(ui.renderTeamBoardView({ team: teamBoardFixture() }), 'agy-team-reopen-btn'), null);
+  assert.equal(ui.find(ui.renderTeamBoardView({ team: teamBoardFixture(), onReopenFailed: 'not-a-function' }), 'agy-team-reopen-btn'), null);
+});
+
+test('SubagentWorkspaceView routes agy-team-reopen-btn through env.reopenExternalTeamTasks and refreshes the team detail plus team list', async () => {
+  const team = {
+    teamId: 'team_alpha',
+    title: 'Release Train',
+    goal: 'Ship it',
+    status: 'active',
+    limits: { maxMessagesPerMember: 6, maxMessageChars: 8000 },
+    members: [],
+    tasks: teamBoardFixture().tasks,
+    recentMessages: teamBoardFixture().messages
+  };
+  const workerStatus = { active: [], recent: [{ sessionId: 'sub_planner', role: 'Planner', status: 'completed', parentConversationId: '' }] };
+  const reopenCalls = [];
+  const detailCalls = [];
+  const listCalls = [];
+  const pendingEffects = [];
+  let reopenResult = { ok: true, teamId: 'team_alpha', reopenedTaskIds: ['t5'], team, summary: { failed: 0 } };
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
+    strictHooks: true,
+    externalWorkers: () => workerStatus,
+    getExternalWorkerStatus: async () => workerStatus,
+    getExternalWorkerDetail: async () => ({ ok: true, session: null }),
+    listExternalTeams: async () => { listCalls.push(true); return { ok: true, teams: [team] }; },
+    getExternalTeamDetail: async teamId => { detailCalls.push(teamId); return { ok: true, teamId, team }; },
+    reopenExternalTeamTasks: async (teamId, taskIds) => { reopenCalls.push({ teamId, taskIds }); return reopenResult; },
+    useEffect: fn => { pendingEffects.push(fn); },
+    setInterval: () => 1
+  });
+  const settle = async () => {
+    for (const fn of pendingEffects.splice(0)) { try { fn(); } catch {} }
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  };
+
+  ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  await settle();
+  const workersTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  ui.find(workersTree, 'agy-subws-pane-teams').props.onClick();
+  await settle();
+  const teamTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  assert.ok(ui.find(teamTree, 'agy-team-board'), 'team board renders on the tasks pane');
+
+  const reopenBtn = ui.find(ui.find(teamTree, 'agy-team-board-header'), 'agy-team-reopen-btn');
+  assert.ok(reopenBtn, 'a team with failed tasks wires onReopenFailed into the header');
+  const detailsBefore = detailCalls.length;
+  const listsBefore = listCalls.length;
+  reopenBtn.props.onClick();
+  await settle();
+
+  // Workers-pane default forwards no explicit task ids, so the host reopens every failed task.
+  assert.deepEqual(reopenCalls, [{ teamId: 'team_alpha', taskIds: undefined }]);
+  assert.ok(detailCalls.length > detailsBefore, 'a successful reopen refreshes the team detail');
+  assert.equal(detailCalls.at(-1), 'team_alpha');
+  assert.ok(listCalls.length > listsBefore, 'a successful reopen refreshes the team list');
+
+  // A rejected reopen surfaces the host error inside the board instead of silently passing.
+  reopenResult = { ok: false, code: 'team-not-found', error: 'Team not found: team_alpha' };
+  const afterFailureTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  const retryBtn = ui.find(ui.find(afterFailureTree, 'agy-team-board-header'), 'agy-team-reopen-btn');
+  assert.ok(retryBtn, 'the reopen action stays available after a failure');
+  retryBtn.props.onClick();
+  await settle();
+  const errorTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  const boardError = ui.find(errorTree, 'agy-team-board-error');
+  assert.ok(boardError, 'a failed reopen must surface a board-level error');
+  assert.equal(ui.collectText(boardError).trim(), 'Team not found: team_alpha');
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(errorTree)), false);
+
+  // Hosts without the reopen bridge never render the action at all.
+  const legacyUi = createPanelHarness(null, { enabled: true, externalSubagents: true, language: 'zh-CN' }, {
+    externalWorkers: () => workerStatus,
+    getExternalWorkerStatus: async () => workerStatus,
+    getExternalWorkerDetail: async () => ({ ok: true, session: null }),
+    listExternalTeams: async () => ({ ok: true, teams: [team] }),
+    getExternalTeamDetail: async teamId => ({ ok: true, teamId, team }),
+    useEffect: fn => { pendingEffects.push(fn); },
+    setInterval: () => 1
+  });
+  legacyUi.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  await settle();
+  const legacyWorkersTree = legacyUi.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  legacyUi.find(legacyWorkersTree, 'agy-subws-pane-teams').props.onClick();
+  await settle();
+  const legacyTree = legacyUi.renderSubagentWorkspace({ initialSessionId: 'sub_planner' });
+  assert.ok(legacyUi.find(legacyTree, 'agy-team-board'));
+  assert.equal(legacyUi.find(legacyTree, 'agy-team-reopen-btn'), null, 'no bridge means no reopen action');
 });

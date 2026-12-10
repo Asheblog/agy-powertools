@@ -4704,3 +4704,85 @@ test('live mid-flight steering strings localize cleanly across all 13 languages 
     assert.ok(panels.includes(testId), `native-panels.js must render ${testId}`);
   }
 });
+
+test('Team Reopen copy localizes cleanly across all 13 languages and all 10 wave4 packs', async () => {
+  const { wave4UiEntries } = await import('../lib/locales/wave4.mjs');
+  const forbiddenDot = /[\u00b7\u2022\u2027\u30fb]/u;
+  const panels = readFileSync('lib/native-panels.js', 'utf8');
+
+  const pairs = [
+    ['重开失败任务', 'Reopen failed tasks'],
+    ['无法重开失败任务', 'Could not reopen failed tasks']
+  ];
+
+  // Each string must exist as a genuine text() pair in the panels source.
+  for (const [zh, en] of pairs) {
+    assert.ok(
+      panels.includes(`text('${zh}','${en}')`),
+      `native-panels.js must contain a text() pair for ${en}`
+    );
+    assert.doesNotMatch(zh, forbiddenDot);
+    assert.doesNotMatch(en, forbiddenDot);
+    assert.doesNotMatch(toZhTw(zh), forbiddenDot);
+  }
+
+  // The Team Reopen action must stay wired to its stable test id and the reopen bridge.
+  assert.ok(panels.includes('agy-team-reopen-btn'), 'native-panels.js must render agy-team-reopen-btn');
+  assert.ok(panels.includes('env.reopenExternalTeamTasks'), 'native-panels.js must call env.reopenExternalTeamTasks');
+
+  // Clean Traditional conversion of every new glyph.
+  assert.equal(toZhTw('重开失败任务'), '重開失敗任務');
+  assert.equal(toZhTw('无法重开失败任务'), '無法重開失敗任務');
+
+  const context = vm.createContext({
+    document: { nodeType: 9, createTreeWalker: () => ({ nextNode: () => null }), querySelectorAll: () => [] },
+    NodeFilter: { SHOW_TEXT: 4 }, __agyToZhTw: toZhTw,
+    MutationObserver: class { observe() {} disconnect() {} }
+  });
+  vm.runInContext(readFileSync('lib/native-i18n.js', 'utf8'), context);
+  const { uiText } = context.__agyI18n;
+
+  assert.equal(SUPPORTED_LANGUAGES.length, 13);
+  for (const language of SUPPORTED_LANGUAGES) {
+    const pack = getLocalePack(language);
+    context.__agyLocalePack = pack;
+    for (const [zh, en] of pairs) {
+      const translated = uiText(zh, en, language);
+      assert.ok(translated && translated.trim(), `${language}: missing translation for ${en}`);
+      assert.doesNotMatch(translated, forbiddenDot, `${language}: forbidden dot in ${en}`);
+      if (language === 'zh-CN') assert.equal(translated, zh);
+      else if (language === 'zh-TW') assert.equal(translated, toZhTw(zh), `zh-TW mismatch for ${en}`);
+      else if (language === 'en') assert.equal(translated, en);
+      else {
+        assert.ok(Object.hasOwn(pack.uiEntries, en), `${language}: missing uiEntries[${en}]`);
+        assert.equal(translated, pack.uiEntries[en], `${language}: uiText mismatch for ${en}`);
+        assert.notEqual(translated, en, `${language}: untranslated ${en}`);
+        if (language !== 'ja') {
+          assert.doesNotMatch(translated, /[\u4e00-\u9fff]/u, `${language}: CJK leak in ${en}`);
+        }
+      }
+    }
+  }
+
+  // wave4 pack parity for the Team Reopen keys across every one of the 10 shipped packs.
+  const packs = ['fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'pt-BR', 'tr', 'th'];
+  assert.equal(packs.length, 10);
+  const seen = new Map();
+  for (const language of packs) {
+    const entries = wave4UiEntries(language);
+    assert.ok(Object.keys(entries).length > 0, `${language}: empty wave4 payload`);
+    for (const [, en] of pairs) {
+      const value = entries[en];
+      assert.ok(typeof value === 'string' && value.trim(), `${language}: missing wave4 key ${en}`);
+      assert.notEqual(value, en, `${language}: untranslated wave4 key ${en}`);
+      assert.doesNotMatch(value, forbiddenDot, `${language}: forbidden dot in ${en}`);
+      if (language !== 'ja') {
+        assert.doesNotMatch(value, /[\u4e00-\u9fff]/u, `${language}: CJK leak in ${en}`);
+      }
+      const prev = seen.get(en);
+      if (prev) assert.notEqual(prev.value, value, `${language}: duplicate wave4 translation for ${en}`);
+      seen.set(en, { language, value });
+    }
+  }
+  assert.equal(seen.size, pairs.length);
+});

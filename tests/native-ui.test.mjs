@@ -10348,6 +10348,209 @@ test('external.team.* RPCs degrade defensively when the team service is unavaila
   }
 });
 
+test('external.team.reopen Host RPC forwards teamId/taskIds/allFailed, normalizes junk and degrades defensively', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { startNativeIntegration } = await import('../lib/native-host.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-team-reopen-rpc-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  writeFileSync(portFile, '19622\n/devtools/browser/reopen\n');
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes('/json/list')) {
+      return {
+        ok: true,
+        json: async () => [{
+          id: 'win-reopen',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'https://127.0.0.1:45623/c/conv-reopen',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:19622/devtools/page/win-reopen'
+        }]
+      };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  let onEventHandler = null;
+  const replies = new Map();
+  let seq = 1;
+  const reopenCalls = [];
+  const teamFixture = {
+    version: 1,
+    teamId: 'team_alpha',
+    title: 'Release Train',
+    goal: 'Ship the shared board',
+    conversationId: 'conv-reopen',
+    status: 'active',
+    limits: { maxMessagesPerMember: 64, maxMessageChars: 8000 },
+    members: [{ name: 'planner', sessionId: 'sub_planner', role: 'Planner', status: 'idle', sentCount: 1, joinedAt: 11, updatedAt: 12 }],
+    tasks: [
+      { id: 't1', title: 'Draft plan', status: 'failed', blockedBy: [], writeScopes: [], assignedTo: '', owner: null, version: 1, resultSummary: '', error: 'boom', createdAt: 11, updatedAt: 12 },
+      { id: 't2', title: 'Write code', status: 'failed', blockedBy: [], writeScopes: [], assignedTo: '', owner: null, version: 1, resultSummary: '', error: 'boom', createdAt: 11, updatedAt: 12 }
+    ],
+    messages: []
+  };
+
+  const mockExternalAgent = {
+    async listWorkers() { return { ok: true, enabled: true, settings: {}, codex: { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] }, providers: [], activeWorkers: [], recentWorkers: [] }; },
+    getWorkerStatus() { return { ok: true, active: [], recent: [] }; },
+    getTeamStatus({ teamId } = {}) { return { ok: true, teamId, team: teamFixture, summary: { failed: 2 } }; },
+    async reopenTeamTasks({ teamId, taskIds, allFailed } = {}) {
+      reopenCalls.push({ teamId, taskIds, allFailed });
+      const reopenedTaskIds = Array.isArray(taskIds) && taskIds.length > 0 ? [...taskIds] : ['t1', 't2'];
+      return { ok: true, teamId, reopenedTaskIds, team: teamFixture, summary: { failed: 0 } };
+    }
+  };
+
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      parseSessionData: () => ({ conversationId: 'conv-reopen', requests: [], turns: [], contextWindow: {}, telemetry: {} }),
+      portFile,
+      dataDir: dir,
+      wsl: false,
+      onStatus() {},
+      discover: async () => [],
+      externalAgent: mockExternalAgent,
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(fn) { onEventHandler = fn; },
+        async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f-reopen' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-reopen' };
+          if (method === 'Runtime.evaluate') {
+            const expression = String(params.expression || '');
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.40.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+            if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
+          }
+          return { result: { value: true } };
+        }
+      })
+    });
+
+    await stop.ready;
+    await onEventHandler({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: 91, origin: 'https://127.0.0.1:45623', auxData: { isDefault: true, frameId: 'f-reopen' } } }
+    });
+    const rpc = async (method, payload = {}) => {
+      const id = seq++;
+      await onEventHandler({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 91, payload: JSON.stringify({ id, method, ...payload }) }
+      });
+      return replies.get(id);
+    };
+
+    // Explicit task ids are trimmed, non-strings dropped, and the Worker 1 contract flows back verbatim.
+    const targeted = await rpc('external.team.reopen', { teamId: '  team_alpha  ', taskIds: ['  t2  ', 42, '', null, 't1'], allFailed: false });
+    assert.equal(targeted.ok, true);
+    assert.equal(targeted.teamId, 'team_alpha');
+    assert.deepEqual(targeted.reopenedTaskIds, ['t2', 't1']);
+    assert.deepEqual(targeted.summary, { failed: 0 });
+    assert.equal(targeted.team.teamId, 'team_alpha');
+    assert.deepEqual(reopenCalls[0], { teamId: 'team_alpha', taskIds: ['t2', 't1'], allFailed: false });
+
+    // An empty taskIds list stays an empty array while allFailed drives the reopen.
+    const allFailed = await rpc('external.team.reopen', { teamId: 'team_alpha', taskIds: [], allFailed: true });
+    assert.equal(allFailed.ok, true);
+    assert.deepEqual(reopenCalls[1], { teamId: 'team_alpha', taskIds: [], allFailed: true });
+    const junk = await rpc('external.team.reopen', { teamId: 42, taskIds: 'nope', allFailed: 'yes' });
+    assert.equal(junk.ok, true);
+    assert.deepEqual(reopenCalls[2], { teamId: '', taskIds: undefined, allFailed: false });
+    assert.doesNotMatch(JSON.stringify({ targeted, allFailed, junk }), /[\u00b7\u2022\u2027\u30fb]/u);
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('external.team.reopen reports team-unavailable when the backend has no reopen service', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { startNativeIntegration } = await import('../lib/native-host.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-team-reopen-legacy-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  writeFileSync(portFile, '19722\n/devtools/browser/reopen-legacy\n');
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes('/json/list')) {
+      return {
+        ok: true,
+        json: async () => [{
+          id: 'win-reopen-legacy',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'https://127.0.0.1:45723/c/conv-reopen-legacy',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:19722/devtools/page/win-reopen-legacy'
+        }]
+      };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  let onEventHandler = null;
+  const replies = new Map();
+  let seq = 1;
+  const legacyExternalAgent = {
+    async listWorkers() { return { ok: true, enabled: true, settings: {}, codex: { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] }, providers: [], activeWorkers: [], recentWorkers: [] }; },
+    getWorkerStatus() { return { ok: true, active: [], recent: [] }; },
+    getTeamStatus({ teamId } = {}) { return { ok: true, teamId, team: { teamId, tasks: [], members: [], messages: [] }, summary: { failed: 0 } }; }
+  };
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      parseSessionData: () => ({ conversationId: 'conv-reopen-legacy', requests: [], turns: [], contextWindow: {}, telemetry: {} }),
+      portFile,
+      dataDir: dir,
+      wsl: false,
+      onStatus() {},
+      discover: async () => [],
+      externalAgent: legacyExternalAgent,
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(fn) { onEventHandler = fn; },
+        async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f-reopen-legacy' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-reopen-legacy' };
+          if (method === 'Runtime.evaluate') {
+            const expression = String(params.expression || '');
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.40.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+            if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
+          }
+          return { result: { value: true } };
+        }
+      })
+    });
+    await stop.ready;
+    await onEventHandler({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: 92, origin: 'https://127.0.0.1:45723', auxData: { isDefault: true, frameId: 'f-reopen-legacy' } } }
+    });
+    const rpc = async (method, payload = {}) => {
+      const id = seq++;
+      await onEventHandler({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 92, payload: JSON.stringify({ id, method, ...payload }) }
+      });
+      return replies.get(id);
+    };
+
+    const reply = await rpc('external.team.reopen', { teamId: 'team_alpha', allFailed: true });
+    assert.deepEqual(reply, { ok: false, code: 'team-unavailable', error: 'Team service unavailable' });
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('v2.41.0 native-ui env exposes Shared Task Team RPC helpers with 10s timeouts and full-screen team routing', async () => {
   const p = page(true);
   p.context.location.pathname = '/c/conv-team-env';
@@ -19627,6 +19830,89 @@ test('native-ui env exposes steerExternalWorker bridging external.workers.steer 
     'external.team.delete'
   ]);
   assert.deepEqual(timeouts.slice(0, 7), [10000, 10000, 15000, 10000, 10000, 10000, 10000]);
+
+  p.context.__agyPowertools.dispose();
+});
+
+test('native-ui env exposes reopenExternalTeamTasks bridging external.team.reopen with allFailed fallback and a 10s timeout', async () => {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-reopen-env';
+  const hostCalls = [];
+  const timeouts = [];
+  let env = null;
+  p.context.setTimeout = (_fn, ms) => { timeouts.push(ms); return timeouts.length; };
+  p.context.clearTimeout = () => {};
+  p.context.__agyNativeBindings = { markdown: function c4() { return null; }, k0: function k0() { return null; } };
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.router = () => ({ navigate: async () => {} });
+  const settings = { enabled: true, language: 'zh-CN' };
+  p.context.__agyInitialSettings = { ...settings };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    hostCalls.push(req);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, settings);
+      else if (req.method === 'external.team.reopen') {
+        const reopenedTaskIds = Array.isArray(req.taskIds) && req.taskIds.length > 0 ? req.taskIds : ['t1', 't5'];
+        p.context.__agyPowertoolsReceive(req.id, { ok: true, teamId: req.teamId, reopenedTaskIds, team: { teamId: req.teamId, tasks: [], members: [], messages: [] }, summary: { failed: 0 } });
+      }
+      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
+  };
+  vm.runInContext(source, p.context);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(typeof env.reopenExternalTeamTasks, 'function');
+
+  // Explicit task ids forward as-is with allFailed disabled.
+  const explicitStart = hostCalls.length;
+  timeouts.length = 0;
+  const explicit = await env.reopenExternalTeamTasks('team_alpha', ['t5', 't1']);
+  const explicitCall = hostCalls.slice(explicitStart)[0];
+  assert.equal(explicitCall.method, 'external.team.reopen');
+  assert.equal(explicitCall.teamId, 'team_alpha');
+  assert.deepEqual(explicitCall.taskIds, ['t5', 't1']);
+  assert.equal(explicitCall.allFailed, false);
+  assert.deepEqual(timeouts.slice(0, 1), [10000]);
+  assert.deepEqual(explicit.reopenedTaskIds, ['t5', 't1']);
+
+  // Omitting taskIds (or passing an empty list) flips allFailed on so the host reopens every failed task.
+  const defaultStart = hostCalls.length;
+  timeouts.length = 0;
+  const allFailedRes = await env.reopenExternalTeamTasks('team_alpha');
+  const defaultCall = hostCalls.slice(defaultStart)[0];
+  assert.equal(defaultCall.method, 'external.team.reopen');
+  assert.equal(defaultCall.teamId, 'team_alpha');
+  assert.deepEqual(defaultCall.taskIds, []);
+  assert.equal(defaultCall.allFailed, true);
+  assert.deepEqual(timeouts.slice(0, 1), [10000]);
+  assert.deepEqual(allFailedRes.reopenedTaskIds, ['t1', 't5']);
+
+  const emptyStart = hostCalls.length;
+  await env.reopenExternalTeamTasks('team_alpha', []);
+  const emptyCall = hostCalls.slice(emptyStart)[0];
+  assert.deepEqual(emptyCall.taskIds, []);
+  assert.equal(emptyCall.allFailed, true);
+
+  const junkStart = hostCalls.length;
+  await env.reopenExternalTeamTasks('team_alpha', 'not-an-array');
+  const junkCall = hostCalls.slice(junkStart)[0];
+  assert.equal(junkCall.allFailed, true, 'a non-array taskIds argument must fall back to allFailed');
+
+  // Existing external.workers.* order and timeouts stay untouched by the new bridge.
+  timeouts.length = 0;
+  const orderStart = hostCalls.length;
+  await env.steerExternalWorker('sub_1', 'steer now', 'q_9');
+  await env.getExternalTeamDetail('team_alpha');
+  await env.reopenExternalTeamTasks('team_alpha', ['t1']);
+  assert.deepEqual(hostCalls.slice(orderStart).map(c => c.method), [
+    'external.workers.steer',
+    'external.team.detail',
+    'external.team.reopen'
+  ]);
+  assert.deepEqual(timeouts.slice(0, 3), [10000, 10000, 10000]);
 
   p.context.__agyPowertools.dispose();
 });

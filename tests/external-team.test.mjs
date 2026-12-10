@@ -23,6 +23,7 @@ import {
   normalizeSafeTeamId,
   readTeamInbox,
   registerTeamMember,
+  reopenTeamTasks,
   sendTeamMessage,
   summarizeTeam,
   teamFilePath,
@@ -30,7 +31,13 @@ import {
   updateTeamMemberStatus,
   waitForTeamUpdate
 } from '../lib/external-team.mjs';
-import { createExternalAgentService, getTeamToolDefinitions, getWorkspaceToolDefinitions } from '../lib/external-agent.mjs';
+import {
+  createExternalAgentService,
+  getTeamToolDefinitions,
+  getWorkspaceToolDefinitions,
+  reconcileDeadRunningWorkers
+} from '../lib/external-agent.mjs';
+import { createWorkerQuestion, getWorkerCommsState } from '../lib/external-steering.mjs';
 
 function makeTempDir(prefix = 'agy-team-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -1070,6 +1077,335 @@ test('a crashing worker fails the task it held so teammates never wait forever',
   const peerWait = await waitForTeamUpdate({ dataDir, teamId: 'team_crash', memberName: 'peer', waitMs: 30_000, pollMs: 40 });
   assert.equal(peerWait.reason, 'terminal');
   assert.deepEqual(peerWait.readyTaskIds, []);
+});
+
+test('reopenTeamTasks reopens every failed task, resets failed members, and flips the team back to active', t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-reopen-');
+  t.after(clean);
+  const teamId = 'team_reopen';
+  createTeam({ dataDir, teamId, title: 'Recovery', tasks: [
+    { id: 't1', title: 'Interrupted work' },
+    { id: 't2', title: 'Downstream work', blockedBy: ['t1'] }
+  ] });
+
+  claimTeamTask({ dataDir, teamId, memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1' });
+  const failed = updateTeamMemberStatus({
+    dataDir, teamId, memberName: 'alpha', sessionId: 'ext_alpha',
+    status: 'failed', failOwnedInProgressTasks: true, errorMessage: 'host crashed'
+  });
+  assert.equal(failed.ok, true, failed.error);
+  assert.deepEqual(failed.failedTaskIds, ['t1']);
+  assert.equal(failed.teamStatus, 'failed');
+
+  const before = getTeam({ dataDir, teamId }).team;
+  assert.equal(before.status, 'failed');
+  assert.equal(before.tasks[0].status, 'failed');
+  assert.equal(before.tasks[0].owner, 'alpha');
+  assert.equal(before.tasks[1].blockedByFailed, true);
+  assert.equal(before.members.find(member => member.name === 'alpha').status, 'failed');
+
+  const reopened = reopenTeamTasks({ dataDir, teamId });
+  assert.equal(reopened.ok, true, reopened.error);
+  assert.equal(reopened.teamId, teamId);
+  assert.deepEqual(reopened.reopenedTaskIds, ['t1']);
+  assert.equal(reopened.team.status, 'active');
+  const t1 = reopened.team.tasks.find(task => task.id === 't1');
+  assert.equal(t1.status, 'pending');
+  assert.equal(t1.owner, null);
+  assert.equal(t1.ownerSessionId, null);
+  assert.equal(t1.error, '');
+  assert.equal(t1.startedAt, null);
+  assert.equal(t1.completedAt, null);
+  assert.equal(t1.ready, true);
+  // The downstream task is no longer deadlocked by the reopened failure.
+  assert.equal(reopened.team.tasks.find(task => task.id === 't2').blockedByFailed, false);
+  assert.equal(reopened.team.members.find(member => member.name === 'alpha').status, 'idle');
+  assert.equal(reopened.summary.failed, 0);
+  assert.equal(reopened.summary.ready, 1);
+
+  // Persisted state matches the returned payload.
+  const persisted = getTeam({ dataDir, teamId }).team;
+  assert.equal(persisted.status, 'active');
+  assert.equal(persisted.tasks[0].status, 'pending');
+  // claim (0 -> 1), fail (1 -> 2), reopen (2 -> 3): every transition bumps the version.
+  assert.equal(persisted.tasks[0].version, 3);
+
+  // The reopened task is claimable again by the same member name.
+  const reclaim = claimTeamTask({ dataDir, teamId, memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1',
+    expectedVersion: persisted.tasks[0].version });
+  assert.equal(reclaim.ok, true, reclaim.error);
+  assert.equal(reclaim.task.status, 'in_progress');
+
+  // Reopening with nothing failed is a clean no-op.
+  const noop = reopenTeamTasks({ dataDir, teamId });
+  assert.equal(noop.ok, true);
+  assert.deepEqual(noop.reopenedTaskIds, []);
+});
+
+test('reopenTeamTasks honors explicit taskIds and reports unknown ids', t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-reopen-ids-');
+  t.after(clean);
+  const teamId = 'team_reopen_ids';
+  createTeam({ dataDir, teamId, title: 'Selective recovery', tasks: [
+    { id: 'a', title: 'A' },
+    { id: 'b', title: 'B' },
+    { id: 'c', title: 'C' }
+  ] });
+  for (const taskId of ['a', 'b', 'c']) {
+    claimTeamTask({ dataDir, teamId, memberName: `member_${taskId}`, sessionId: `ext_${'abc'.indexOf(taskId)}`, taskId });
+    failTeamTask({ dataDir, teamId, memberName: `member_${taskId}`, sessionId: `ext_${'abc'.indexOf(taskId)}`,
+      taskId, error: `${taskId} broke` });
+  }
+  assert.equal(getTeam({ dataDir, teamId }).team.status, 'failed');
+
+  const partial = reopenTeamTasks({ dataDir, teamId, taskIds: ['b'] });
+  assert.equal(partial.ok, true, partial.error);
+  assert.deepEqual(partial.reopenedTaskIds, ['b']);
+  assert.deepEqual(
+    partial.team.tasks.map(task => [task.id, task.status]),
+    [['a', 'failed'], ['b', 'pending'], ['c', 'failed']]
+  );
+
+  // An unknown id fails the whole call instead of half-reopening the board.
+  const unknown = reopenTeamTasks({ dataDir, teamId, taskIds: ['ghost'] });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.code, 'task-not-found');
+
+  const invalidTaskId = reopenTeamTasks({ dataDir, teamId, taskIds: ['../escape'] });
+  assert.equal(invalidTaskId.code, 'invalid-task-id');
+
+  assert.equal(reopenTeamTasks({ dataDir, teamId: '../escape' }).code, 'invalid-team-id');
+  assert.equal(reopenTeamTasks({ dataDir, teamId: 'team_missing' }).code, 'team-not-found');
+});
+
+test('reopenTeamTasks reopens an in-progress claim only when includeInProgress is set and ownership matches', t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-reopen-progress-');
+  t.after(clean);
+  const teamId = 'team_reopen_progress';
+  createTeam({ dataDir, teamId, title: 'In progress', tasks: [
+    { id: 'a', title: 'A' },
+    { id: 'b', title: 'B' }
+  ] });
+  const claim = claimTeamTask({ dataDir, teamId, memberName: 'alpha', sessionId: 'ext_alpha', taskId: 'a' });
+  assert.equal(claim.ok, true, claim.error);
+  claimTeamTask({ dataDir, teamId, memberName: 'beta', sessionId: 'ext_beta', taskId: 'b' });
+
+  // Plain reopen never touches a live claim: the worker still owns it.
+  assert.deepEqual(reopenTeamTasks({ dataDir, teamId }).reopenedTaskIds, []);
+
+  // Ownership narrows the sweep to one member's interrupted work.
+  const alphaOnly = reopenTeamTasks({ dataDir, teamId, includeInProgress: true, ownedByMember: 'alpha', ownedBySessionId: 'ext_alpha' });
+  assert.deepEqual(alphaOnly.reopenedTaskIds, ['a']);
+  assert.deepEqual(
+    alphaOnly.team.tasks.map(task => [task.id, task.status, task.owner]),
+    [['a', 'pending', null], ['b', 'in_progress', 'beta']]
+  );
+
+  const betaOnly = reopenTeamTasks({ dataDir, teamId, includeInProgress: true, ownedBySessionId: 'ext_beta' });
+  assert.deepEqual(betaOnly.reopenedTaskIds, ['b']);
+  assert.equal(betaOnly.team.tasks.find(task => task.id === 'b').status, 'pending');
+});
+
+test('continueWorker auto-reopens the interrupted task of a stale team worker before it restarts', { timeout: 120_000 }, async t => {
+  const tmp = makeTempDir('agy-team-resume-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const ws = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, 'a.mjs'), 'export const a = 1;\n', 'utf8');
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  createTeam({
+    dataDir,
+    teamId: 'team_resume',
+    title: 'Crash resume',
+    tasks: [
+      { id: 't1', title: 'Interrupted task' },
+      { id: 't2', title: 'Downstream task', blockedBy: ['t1'] }
+    ]
+  });
+
+  let crashingRun = true;
+  let resumeTurns = 0;
+  let reclaimResult = null;
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async callOpts => {
+      const turn = callOpts.messages.filter(message => message.role === 'assistant').length;
+      if (crashingRun) {
+        // The first run claims t1 and then dies with the task still in progress.
+        if (turn === 0) {
+          return { ok: true, text: 'Claiming t1.', toolCalls: [{ id: 'r1', name: 'team_claim_task', arguments: { taskId: 't1' } }] };
+        }
+        throw new Error('provider exploded');
+      }
+      resumeTurns += 1;
+      if (resumeTurns === 1) {
+        // Without the automatic reopen this claim would fail with task-already-claimed.
+        return { ok: true, text: 'Reclaiming the interrupted task.', toolCalls: [{ id: 'r2', name: 'team_claim_task', arguments: { taskId: 't1' } }] };
+      }
+      if (resumeTurns === 2) {
+        const claimMessage = callOpts.messages.filter(message => message.role === 'tool').at(-1);
+        reclaimResult = claimMessage ? JSON.parse(claimMessage.content) : null;
+        return { ok: true, text: 'Finishing recovered work.', toolCalls: [{ id: 'r3', name: 'team_complete_task', arguments: { taskId: 't1', resultSummary: 'Recovered after a host crash' } }] };
+      }
+      return { ok: true, text: 'Recovered.', toolCalls: [] };
+    }
+  });
+
+  const crashed = await service.runWorker({
+    prompt: 'Own t1 then crash',
+    role: 'Crashy Worker',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId: 'team_resume',
+    memberName: 'crashy'
+  });
+  assert.equal(crashed.ok, false);
+  const crashedTeam = getTeam({ dataDir, teamId: 'team_resume' }).team;
+  assert.equal(crashedTeam.status, 'failed');
+  assert.equal(crashedTeam.tasks.find(task => task.id === 't1').status, 'failed');
+  assert.equal(crashedTeam.members.find(member => member.name === 'crashy').status, 'failed');
+
+  crashingRun = false;
+  const resumed = await service.continueWorker({
+    sessionId: crashed.sessionId,
+    prompt: 'Resume the interrupted task.',
+    cwd: ws,
+    permission: 'workspace-write'
+  });
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.status, 'completed');
+  assert.equal(resumeTurns > 0, true, 'the resumed worker must actually run turns');
+  assert.equal(resumed.memberName, 'crashy');
+  // The resumed worker reclaimed the exact task it lost before the crash.
+  assert.equal(reclaimResult?.ok, true, reclaimResult?.error);
+  assert.equal(reclaimResult?.task?.id, 't1');
+
+  const recovered = getTeam({ dataDir, teamId: 'team_resume' }).team;
+  assert.equal(recovered.tasks.find(task => task.id === 't1').status, 'completed');
+  assert.equal(recovered.tasks.find(task => task.id === 't1').resultSummary, 'Recovered after a host crash');
+  assert.equal(recovered.tasks.find(task => task.id === 't2').blockedByFailed, false);
+  assert.equal(recovered.status, 'active');
+});
+
+test('reconcileDeadRunningWorkers sweeps a dead host, fails its task, and resolves its pending question', async t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-dead-sweep-');
+  t.after(clean);
+  const deadPid = 999_992;
+  const sessionId = 'ext_swept';
+  const runId = 'run_swept';
+  const liveDir = join(dataDir, 'external-workers', 'live-status');
+  const sessionsDir = join(dataDir, 'external-workers', 'sessions');
+  mkdirSync(liveDir, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+
+  createTeam({ dataDir, teamId: 'team_sweep', title: 'Sweep', tasks: [{ id: 't1', title: 'Held task' }] });
+  claimTeamTask({ dataDir, teamId: 'team_sweep', memberName: 'alpha', sessionId, taskId: 't1' });
+
+  writeFileSync(join(liveDir, `${sessionId}.json`), JSON.stringify({
+    updatedAt: 2_000,
+    record: {
+      sessionId, runId, hostPid: deadPid, teamId: 'team_sweep', memberName: 'alpha',
+      role: 'Swept Worker', status: 'running', phase: 'running',
+      startedAt: 1_000, updatedAt: 2_000, finishedAt: null, durationMs: 0, error: ''
+    }
+  }), 'utf8');
+  writeFileSync(join(sessionsDir, `${sessionId}.json`), JSON.stringify({
+    version: 2, backend: 'api', sessionId, runId, teamId: 'team_sweep', memberName: 'alpha',
+    role: 'Swept Worker', status: 'running', phase: 'running',
+    startedAt: 1_000, updatedAt: 2_000, finishedAt: null, durationMs: 0,
+    turns: [{ status: 'running', startedAt: 1_000, updatedAt: 2_000, finishedAt: null, durationMs: 0 }]
+  }), 'utf8');
+
+  // A worker that died while blocked on ask_parent must not leave a live question.
+  const asked = createWorkerQuestion({ dataDir, sessionId, runId, question: 'Which module should I refactor?' });
+  assert.equal(asked.ok, true, asked.error);
+  const questionId = asked.question.id;
+  assert.equal(getWorkerCommsState({ dataDir, sessionId, runId }).pendingQuestion?.id, questionId);
+
+  const swept = reconcileDeadRunningWorkers({ dataDir });
+  assert.equal(swept.ok, true);
+  assert.equal(swept.reconciled.length, 1);
+  assert.equal(swept.reconciled[0].sessionId, sessionId);
+  assert.equal(swept.reconciled[0].runId, runId);
+  assert.equal(swept.reconciled[0].status, 'stale');
+  assert.equal(swept.reconciled[0].role, 'Swept Worker');
+
+  const commsAfter = getWorkerCommsState({ dataDir, sessionId, runId });
+  assert.equal(commsAfter.pendingQuestion, null, 'a dead host must never leave a pending question behind');
+  assert.equal(commsAfter.questions.find(entry => entry.id === questionId)?.status, 'failed');
+
+  const liveAfter = JSON.parse(readFileSync(join(liveDir, `${sessionId}.json`), 'utf8')).record;
+  assert.equal(liveAfter.status, 'stale');
+  assert.match(liveAfter.error, /host process exited/);
+  const sessionAfter = JSON.parse(readFileSync(join(sessionsDir, `${sessionId}.json`), 'utf8'));
+  assert.equal(sessionAfter.status, 'stale');
+  assert.equal(sessionAfter.turns[0].status, 'stale');
+
+  // The team can never stay `running` behind a dead host.
+  const teamAfter = getTeam({ dataDir, teamId: 'team_sweep' }).team;
+  assert.equal(teamAfter.members.find(member => member.name === 'alpha').status, 'failed');
+  assert.equal(teamAfter.tasks.find(task => task.id === 't1').status, 'failed');
+  assert.equal(teamAfter.status, 'failed');
+
+  // The repaired board is reopenable immediately.
+  const reopened = reopenTeamTasks({ dataDir, teamId: 'team_sweep' });
+  assert.deepEqual(reopened.reopenedTaskIds, ['t1']);
+  assert.equal(reopened.team.status, 'active');
+
+  // A live pid must never be swept, and a missing host pid must never be blamed.
+  const liveId = 'ext_still_alive';
+  writeFileSync(join(liveDir, `${liveId}.json`), JSON.stringify({
+    updatedAt: 2_000,
+    record: { sessionId: liveId, runId: 'run_alive', hostPid: 4321, status: 'running', startedAt: 1_000, updatedAt: 2_000, error: '' }
+  }), 'utf8');
+  const pidlessId = 'ext_no_pid';
+  writeFileSync(join(liveDir, `${pidlessId}.json`), JSON.stringify({
+    updatedAt: 2_000,
+    record: { sessionId: pidlessId, runId: 'run_nopid', status: 'running', startedAt: 1_000, updatedAt: 2_000, error: '' }
+  }), 'utf8');
+  const secondSweep = reconcileDeadRunningWorkers({ dataDir, isPidAlive: pid => pid === 4321 });
+  assert.deepEqual(secondSweep.reconciled, []);
+  assert.equal(JSON.parse(readFileSync(join(liveDir, `${liveId}.json`), 'utf8')).record.status, 'running');
+  assert.equal(JSON.parse(readFileSync(join(liveDir, `${pidlessId}.json`), 'utf8')).record.status, 'running');
+});
+
+test('the service exposes reopenTeamTasks behind the external subagent setting', async t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-service-reopen-');
+  t.after(clean);
+  const ws = join(dataDir, 'ws');
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+  createTeam({ dataDir, teamId: 'team_service', title: 'Service reopen', tasks: [{ id: 't1', title: 'Only task' }] });
+  claimTeamTask({ dataDir, teamId: 'team_service', memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1' });
+  updateTeamMemberStatus({
+    dataDir, teamId: 'team_service', memberName: 'alpha', sessionId: 'ext_alpha',
+    status: 'failed', failOwnedInProgressTasks: true, errorMessage: 'host crashed'
+  });
+
+  const service = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  const result = service.reopenTeamTasks({ teamId: 'team_service', allFailed: true });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.reopenedTaskIds, ['t1']);
+  assert.equal(result.team.status, 'active');
+  assert.equal(typeof result.summary.totalTasks, 'number');
+
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, externalSubagents: false }), 'utf8');
+  const disabledService = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  assert.equal(disabledService.reopenTeamTasks({ teamId: 'team_service' }).code, 'disabled');
 });
 
 test('getWorkspaceToolDefinitions stays byte-identical while team tools are additive', () => {

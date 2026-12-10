@@ -5,7 +5,8 @@ import { getAppDataDir, listRecentConversations, resolveConversationId, parseSes
 import { flushPendingAnalyticsWrites } from '../../lib/analytics.mjs';
 import { startNativeIntegration } from '../../lib/native-host.mjs';
 import { serveRuntime } from '../../lib/runtime-control.mjs';
-import { handleSidecarExternalWake, isAgentApiWakeAvailable } from '../../lib/external-wakeup.mjs';
+import { handleSidecarExternalWake, isAgentApiWakeAvailable, reconcileDeadWorkerBatches } from '../../lib/external-wakeup.mjs';
+import { reconcileDeadRunningWorkers } from '../../lib/external-agent.mjs';
 import { installationPaths } from '../../lib/lifecycle.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../../lib/settings.mjs';
 import { createExchangeRateStore } from '../../lib/pricing.mjs';
@@ -215,10 +216,29 @@ if (isDirectRun) {
     isOfficePreviewEnabled: () => !remoteSsh && Boolean(settings.get().enabled && settings.get().officePreview)
   }).catch(() => async () => {});
   sidecarOrigin = closeWebUi.origin || '';
+  // Crash recovery: a worker host that died without reporting a result would leave an
+  // armed completion batch pending forever, so the parent conversation would never be
+  // woken again. This lightweight sweep reconciles dead hosts and fires the wake.
+  let reconcilingBatches = false;
+  const deadWorkerReconcileTimer = setInterval(() => {
+    if (reconcilingBatches) return;
+    reconcilingBatches = true;
+    Promise.resolve()
+      .then(() => reconcileDeadWorkerBatches({
+        dataDir: paths.data,
+        env: process.env,
+        reconcileFn: () => reconcileDeadRunningWorkers({ dataDir: paths.data })
+      }))
+      .catch(() => {})
+      .finally(() => { reconcilingBatches = false; });
+  }, 15_000);
+  // Never keep the process alive just for the watchdog.
+  deadWorkerReconcileTimer.unref?.();
   const stopWithFlush = async opts => {
     try {
       await stop(opts);
     } finally {
+      if (deadWorkerReconcileTimer) clearInterval(deadWorkerReconcileTimer);
       destroyProxyPools();
       await flushPendingAnalyticsWrites({ timeoutMs: 2000 });
     }

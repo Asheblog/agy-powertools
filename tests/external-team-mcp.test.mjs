@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createExternalAgentService } from '../lib/external-agent.mjs';
+import { claimTeamTask, updateTeamMemberStatus } from '../lib/external-team.mjs';
 import { createExternalAgentMcpServer, TOOLS } from '../scripts/external-agent-mcp.mjs';
 
 function makeDataDir(prefix = 'agy-team-mcp-') {
@@ -85,10 +86,13 @@ test('MCP exposes the two team tools with the documented schemas', () => {
   assert.equal(create.inputSchema.additionalProperties, false);
 
   const status = TOOLS.find(tool => tool.name === 'external_team_status');
-  assert.deepEqual(status.inputSchema.properties.action.enum, ['status', 'delete']);
-  for (const key of ['teamId', 'conversationId', 'includeUnscoped']) {
+  assert.deepEqual(status.inputSchema.properties.action.enum, ['status', 'reopen', 'delete']);
+  for (const key of ['teamId', 'conversationId', 'includeUnscoped', 'taskIds']) {
     assert.ok(status.inputSchema.properties[key], `status schema must expose ${key}`);
   }
+  assert.equal(status.inputSchema.properties.taskIds.type, 'array');
+  assert.equal(status.inputSchema.properties.taskIds.items.type, 'string');
+  assert.match(status.inputSchema.properties.taskIds.description, /reopen/);
   assert.equal(status.inputSchema.additionalProperties, false);
 
   const run = TOOLS.find(tool => tool.name === 'external_worker_run');
@@ -180,6 +184,64 @@ test('external_team_create builds a validated board, and external_team_status in
   assert.equal(removed.payload.deleted, true);
   assert.equal((await callTool(mcp, 'external_team_status', { teamId })).payload.code, 'team-not-found');
   assert.deepEqual((await callTool(mcp, 'external_team_status', {})).payload.teams, []);
+});
+
+test('external_team_status({ action: "reopen" }) recovers a failed board over MCP', async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const ws = join(dataDir, 'ws');
+  mkdirSync(ws, { recursive: true });
+  const service = createExternalAgentService({ dataDir, providerStore: makeProviderStore() });
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+
+  const created = await callTool(mcp, 'external_team_create', {
+    title: 'Crash recovery',
+    cwd: ws,
+    tasks: [
+      { id: 't1', title: 'Interrupted work' },
+      { id: 't2', title: 'Downstream work', blockedBy: ['t1'] }
+    ]
+  });
+  const teamId = created.payload.teamId;
+
+  // Simulate a crashed worker host: claim t1, then fail it as the host would.
+  const claimed = service.getTeamStatus({ teamId });
+  assert.equal(claimed.ok, true);
+  claimTeamTask({ dataDir, teamId, memberName: 'alpha', sessionId: 'ext_alpha', taskId: 't1' });
+  updateTeamMemberStatus({
+    dataDir, teamId, memberName: 'alpha', sessionId: 'ext_alpha',
+    status: 'failed', failOwnedInProgressTasks: true, errorMessage: 'host crashed'
+  });
+  const deadBoard = await callTool(mcp, 'external_team_status', { teamId });
+  assert.equal(deadBoard.payload.team.status, 'failed');
+  assert.equal(deadBoard.payload.team.tasks[0].blockedByFailed, false);
+  assert.equal(deadBoard.payload.team.tasks[1].blockedByFailed, true);
+
+  // Reopen without taskIds reopens every failed task.
+  const reopened = await callTool(mcp, 'external_team_status', { teamId, action: 'reopen' });
+  assert.equal(reopened.isError, false, reopened.payload.error);
+  assert.equal(reopened.payload.ok, true);
+  assert.deepEqual(reopened.payload.reopenedTaskIds, ['t1']);
+  assert.equal(reopened.payload.team.status, 'active');
+  assert.equal(reopened.payload.team.tasks[0].status, 'pending');
+  assert.equal(reopened.payload.team.tasks[0].owner, null);
+  assert.equal(reopened.payload.team.tasks[1].blockedByFailed, false);
+  assert.equal(reopened.payload.team.members.find(member => member.name === 'alpha').status, 'idle');
+  assert.match(reopened.payload.message, /Reopened 1 task/);
+  assert.match(reopened.payload.message, /external_worker_run/);
+
+  // Reopening an empty board is a clean no-op instead of an error.
+  const noop = await callTool(mcp, 'external_team_status', { teamId, action: 'reopen' });
+  assert.equal(noop.payload.ok, true);
+  assert.deepEqual(noop.payload.reopenedTaskIds, []);
+  assert.match(noop.payload.message, /No failed task needed reopening/);
+
+  const missingTeam = await callTool(mcp, 'external_team_status', { action: 'reopen' });
+  assert.equal(missingTeam.payload.code, 'team-id-required');
+  const unknownTeam = await callTool(mcp, 'external_team_status', { teamId: 'team_missing', action: 'reopen' });
+  assert.equal(unknownTeam.payload.code, 'team-not-found');
+  const unknownTask = await callTool(mcp, 'external_team_status', { teamId, action: 'reopen', taskIds: ['ghost'] });
+  assert.equal(unknownTask.payload.code, 'task-not-found');
 });
 
 test('external_team_create defaults to the relaxed 8000 / 64 / 512 mailbox caps over MCP', async t => {
