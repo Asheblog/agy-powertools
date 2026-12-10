@@ -493,7 +493,7 @@ export const TOOLS = [
   },
   {
     name: 'external_steer_worker',
-    description: 'Send mid-flight guidance to a running Direct-API external worker without restarting it. The worker receives your message as a [Parent Guidance] user turn before its next model step, and a message with replyTo answers the pending question that raised the external_worker_question wakeup so the worker resumes immediately. Use this only for real course corrections, scope changes, or answers to a worker question. It returns code "worker-not-running" once the worker finished, in which case continue it with external_worker_run({ sessionId, prompt }).',
+    description: 'As the verified owning conversation, send guidance to a running Direct-API worker without restarting it. Guidance arrives before its next model step. Supply replyTo to answer exactly the pending question from external_worker_question; a stale ID is rejected. If the worker finished, continue it with external_worker_run({ sessionId, prompt }).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1612,7 +1612,7 @@ export function createExternalAgentMcpServer({
     };
   }
 
-  async function handleSteerWorker(args) {
+  function handleSteerWorker(args, meta) {
     const settings = readExternalSubagentSettings(dataDir);
     if (!settings.enabled || !settings.externalSubagents) {
       return { ok: false, code: 'disabled', error: 'Powertools external subagents are disabled in Settings.' };
@@ -1620,7 +1620,7 @@ export function createExternalAgentMcpServer({
     if (typeof service.steerWorker !== 'function') {
       return { ok: false, code: 'steer-unsupported', error: 'This external agent service does not support live steering' };
     }
-    const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    const sessionId = normalizeSafeSessionId(args.sessionId);
     if (!sessionId) {
       return {
         ok: false,
@@ -1640,19 +1640,20 @@ export function createExternalAgentMcpServer({
       };
     }
     const replyTo = typeof args.replyTo === 'string' ? args.replyTo.trim() : '';
-
-    const steered = service.steerWorker({
+    const owner = resolveVerifiedWakeOwner({
+      dataDir, toolName: 'external_steer_worker', toolCallId: meta?.toolCallId ?? meta?.tool_call_id,
+      sessionId, env, now
+    });
+    if (!owner.verified) {
+      return { ok: false, code: 'worker-owner-unverified', error: 'This conversation could not be verified. Use live steering in the Powertools UI.' };
+    }
+    return service.steerWorker({
       sessionId,
       message,
       sender: 'parent',
-      replyTo
+      replyTo,
+      ownerConversationId: owner.conversationId
     });
-    if (!steered?.ok) return steered;
-
-    // A question wake batch is one-shot: it is written as 'dispatching' and moved
-    // to 'sent' by the wake transport, so it can never re-dispatch. The worker's
-    // completion batch is deliberately left untouched here.
-    return steered;
   }
 
   async function handleExternalWorkerRun(args, { signal, onProgress, meta = null }) {
@@ -1894,8 +1895,8 @@ export function createExternalAgentMcpServer({
       // blocked question wakes that verified owner, which answers through
       // external_steer_worker. Without a verified owner the worker keeps the plain
       // workspace tool list instead of waiting for a wake nobody can receive.
-      ...(effectiveOwnerVerified ? {
-        allowAskParent: true,
+      ...(effectiveOwnerVerified && readExternalNativeWakeupSetting(dataDir)
+        && (!existingResumeParent || existingResumeParent === effectiveVerifiedOwnerId) ? {
         onParentQuestion: questionEvent => armAndDispatchQuestionWake({
           dataDir,
           runtimeDir,
@@ -2156,7 +2157,7 @@ export function createExternalAgentMcpServer({
       } else if (name === 'external_stop_worker') {
         payload = await handleStopWorker(args, { signal, meta: params?._meta });
       } else if (name === 'external_steer_worker') {
-        payload = await handleSteerWorker(args);
+        payload = handleSteerWorker(args, params?._meta);
       } else if (name === 'external_worktree_action') {
         if (typeof service.worktreeAction !== 'function') {
           payload = {

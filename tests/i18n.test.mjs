@@ -4626,7 +4626,8 @@ test('live mid-flight steering strings localize cleanly across all 13 languages 
     ['插话', 'Steer'],
     ['运行中插话纠偏或回复子智能体…', 'Steer or reply while running...'],
     ['已排入下一步执行', 'Queued for next step'],
-    ['等待回复', 'Waiting for reply']
+    ['等待回复', 'Waiting for reply'],
+    ['发送中…', 'Sending…']
   ];
 
   // Each string must exist as a genuine text() pair in the panels source.

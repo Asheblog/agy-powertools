@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { handleSidecarExternalWake, isAgentApiWakeAvailable, readBatch } from '../lib/external-wakeup.mjs';
 import { createExternalAgentService, PARENT_COMMS_PROTOCOL_RULES } from '../lib/external-agent.mjs';
 import { createExternalAgentMcpServer, TOOLS } from '../scripts/external-agent-mcp.mjs';
@@ -175,10 +176,24 @@ test('consumePendingSteeringMessages delivers each message exactly once under co
   for (let index = 1; index <= 3; index++) {
     enqueueSteeringMessage({ dataDir, sessionId: 'ext_conc1', body: `msg ${index}` });
   }
-  // Parallel consumers must partition the queue, never duplicate it.
-  const outcomes = await Promise.all([1, 2, 3, 4].map(() => (
-    Promise.resolve().then(() => consumePendingSteeringMessages({ dataDir, sessionId: 'ext_conc1' }))
-  )));
+  // Real filesystem contention: synchronous callbacks on one thread cannot race.
+  const moduleUrl = new URL('../lib/external-steering.mjs', import.meta.url).href;
+  const code = `
+    import { parentPort, workerData } from 'node:worker_threads';
+    import { consumePendingSteeringMessages } from ${JSON.stringify(moduleUrl)};
+    parentPort.on('message', () => {
+      parentPort.postMessage(consumePendingSteeringMessages(workerData));
+      parentPort.close();
+    });
+  `;
+  const workerUrl = new URL('data:text/javascript,' + encodeURIComponent(code));
+  const workers = Array.from({ length: 4 }, () => new Worker(workerUrl, { workerData: { dataDir, sessionId: 'ext_conc1' } }));
+  const outcomes = await Promise.all(workers.map(worker => new Promise((resolve, reject) => {
+    worker.once('error', reject);
+    worker.once('message', resolve);
+    worker.postMessage('consume');
+  })));
+  assert.ok(outcomes.every(outcome => outcome.ok));
   const deliveredIds = outcomes.flatMap(outcome => (outcome.messages || []).map(msg => msg.id));
   assert.deepEqual([...deliveredIds].sort(), ['steer_1', 'steer_2', 'steer_3']);
   assert.equal(new Set(deliveredIds).size, 3, 'no steering message may be delivered twice');
@@ -268,11 +283,11 @@ test('getWorkerCommsState and resolveAbandonedQuestions expose and clear pending
   assert.equal(withQuestion.messages.length, 0);
 
   // An unlabeled steering message is bound to the single active question, so the
-  // question stops being pending while the message stays queued for the next turn.
+  // question stops being pending and its answer is reserved for the waiting tool.
   enqueueSteeringMessage({ dataDir, sessionId: 'ext_state1', body: 'queued guidance', now: () => 1200 });
   const afterSteer = getWorkerCommsState({ dataDir, sessionId: 'ext_state1' });
   assert.equal(afterSteer.pendingQuestion, null);
-  assert.equal(afterSteer.pendingSteeringCount, 1);
+  assert.equal(afterSteer.pendingSteeringCount, 0);
   assert.equal(afterSteer.questions[0].status, 'answered');
   assert.equal(afterSteer.questions[0].answer, 'queued guidance');
   assert.equal(afterSteer.messages.length, 1);
@@ -374,6 +389,64 @@ test('waitForQuestionAnswer answers via replyTo, binds unlabeled guidance withou
 });
 
 // --------------------------------------------------------------- E2E: live steer
+
+test('steering queued for a previous run is not injected into a resumed run', t => {
+  const tmp = makeTempDir();
+  t.after(tmp.clean);
+  const dataDir = tmp.dir;
+  const sessionId = 'ext_run_isolated';
+  enqueueSteeringMessage({ dataDir, sessionId, runId: 'run_old', body: 'Old guidance' });
+  enqueueSteeringMessage({ dataDir, sessionId, runId: 'run_new', body: 'Current guidance' });
+  assert.deepEqual(consumePendingSteeringMessages({ dataDir, sessionId, runId: 'run_new' }).messages.map(message => message.body), ['Current guidance']);
+});
+
+test('Direct-API workers launched without a question wake can still receive UI guidance', async t => {
+  const tmp = makeTempDir();
+  t.after(tmp.clean);
+  const dataDir = tmp.dir;
+  enableSettings(dataDir);
+  const entered = Promise.withResolvers();
+  const proceed = Promise.withResolvers();
+  let nextTurn;
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async opts => {
+      if (!opts.messages.some(message => message.role === 'assistant')) {
+        entered.resolve();
+        await proceed.promise;
+        return { ok: true, text: '', toolCalls: [{ id: 'list', name: 'list_dir', arguments: { path: '.' } }] };
+      }
+      nextTurn = opts;
+      return { ok: true, text: 'Finished.', toolCalls: [] };
+    }
+  });
+  const run = service.runWorker({ prompt: 'Inspect the workspace.', cwd: tmp.dir, initialSessionId: 'ext_ui_steering' });
+  await Promise.race([entered.promise, run]);
+  const queued = service.steerWorker({ sessionId: 'ext_ui_steering', message: 'Only inspect the top level.', sender: 'user' });
+  proceed.resolve();
+  assert.equal((await run).ok, true);
+  assert.equal(queued.ok, true);
+  assert.equal(nextTurn.tools.some(tool => tool.name === 'ask_parent'), false);
+  assert.ok(nextTurn.messages.some(message => message.role === 'user' && message.content === '[User Guidance]\nOnly inspect the top level.'));
+});
+
+test('only a current reply answers a question, and the normal guidance drain cannot consume it', async t => {
+  const tmp = makeTempDir();
+  t.after(tmp.clean);
+  const dataDir = tmp.dir;
+  const sessionId = 'ext_question_isolated';
+  enqueueSteeringMessage({ dataDir, sessionId, body: 'Earlier course correction' });
+  const { question } = createWorkerQuestion({ dataDir, sessionId, runId: 'run_one', question: 'Which option?' });
+  const wait = waitForQuestionAnswer({ dataDir, sessionId, questionId: question.id, waitMs: 1000, pollMs: 20 });
+  const reply = enqueueSteeringMessage({ dataDir, sessionId, body: 'Option A', replyTo: question.id });
+  const messages = consumePendingSteeringMessages({ dataDir, sessionId }).messages;
+  assert.equal(reply.resolvedQuestionId, question.id);
+  assert.deepEqual(messages.map(message => message.body), ['Earlier course correction']);
+  assert.equal((await wait).answer, 'Option A');
+  assert.equal(enqueueSteeringMessage({ dataDir, sessionId, body: 'Duplicate', replyTo: question.id }).code, 'question-not-pending');
+  assert.deepEqual(consumePendingSteeringMessages({ dataDir, sessionId }).messages, []);
+});
 
 test('a running Direct-API worker receives [Parent Guidance] before turn 2 and ask_parent resumes after external_steer_worker', { timeout: 120_000 }, async t => {
   const tmp = makeTempDir('agy-steer-e2e-');
@@ -775,6 +848,7 @@ test('ask_parent wakes the verified Sidecar POST /external-worker/wake, external
   assert.equal(blockedWorker.pendingQuestion.id, metadata.questionId);
 
   // 4. external_steer_worker answers with replyTo and resumes the blocked worker.
+  recordOwnerClaim({ dataDir, conversationId: 'conv-parent-side', toolName: 'external_steer_worker', sessionId });
   const steerPayload = await callTool(mcp, 'external_steer_worker', {
     sessionId,
     message: 'No, keep the legacy table for one more release.',
@@ -934,7 +1008,8 @@ test('MCP publishes 9 tools and external_steer_worker validates input, disabled 
   assert.equal(disabled.payload.code, 'disabled');
 
   enableSettings(dataDir);
-  mcp = createExternalAgentMcpServer({ service: createExternalAgentService({ dataDir }), dataDir, env: {} });
+  const verifiedEnv = { ANTIGRAVITY_CONVERSATION_ID: 'conv-steer-owner' };
+  mcp = createExternalAgentMcpServer({ service: createExternalAgentService({ dataDir }), dataDir, env: verifiedEnv });
 
   for (const bad of [undefined, '', '  ', '../escape']) {
     const res = await callTool(mcp, 'external_steer_worker', { sessionId: bad, message: 'Go' });
@@ -956,9 +1031,13 @@ test('MCP publishes 9 tools and external_steer_worker validates input, disabled 
     providerStore: makeProviderStore(),
     completeAgentTurnFn: async () => ({ ok: true, text: 'Finished.', toolCalls: [], usage: { inputTokens: 5, outputTokens: 1, cachedInputTokens: 0 } })
   });
-  const finished = await service.runWorker({ prompt: 'Do it.', cwd: ws, permission: 'workspace-write' });
+  const finished = await service.runWorker({ prompt: 'Do it.', cwd: ws, permission: 'workspace-write', parentConversationId: 'conv-steer-owner' });
   assert.equal(finished.ok, true, finished.error);
-  const notRunning = await callTool(createExternalAgentMcpServer({ service, dataDir, env: {} }), 'external_steer_worker', {
+  const unverified = await callTool(createExternalAgentMcpServer({ service, dataDir, env: {} }), 'external_steer_worker', {
+    sessionId: finished.sessionId, message: 'Change of plan'
+  });
+  assert.equal(unverified.payload.code, 'worker-owner-unverified');
+  const notRunning = await callTool(createExternalAgentMcpServer({ service, dataDir, env: verifiedEnv }), 'external_steer_worker', {
     sessionId: finished.sessionId, message: 'Change of plan'
   });
   assert.equal(notRunning.payload.code, 'worker-not-running');
