@@ -325,6 +325,16 @@ Die folgenden Erweiterungen werden unabhängig von Community-Autoren gepflegt un
 
 ## Changelog
 
+### v2.21.0-beta.4
+
+**Neue Funktionen**
+- **composer** Mit aktivierter Absichtsvorhersage wird nach jeder Antwort in Vordergrund- und Hintergrund-Gesprächen ein Vorschlag erstellt und zwischengespeichert, der beim Zurückkehren ohne weiteren Klick erscheint (#536)
+
+**Fehlerbehebungen**
+- **subagents** Fehlende Benachrichtigungen des Hauptgesprächs behoben, wenn der erste Weckversuch nach Abschluss externer Subagenten fehlschlägt; der eigentliche Fehler bleibt erhalten (#540)
+- **sidebar** Projektname wird in Seitenleistentiteln mit Erstellungsdatum nicht mehr doppelt angezeigt, wenn Antigravity 2.39 nach Projekt gruppiert (#537)
+- **edit** Enter und Esc funktionieren beim direkten Bearbeiten von Nachrichten wieder zuverlässig, das Eingabefeld bleibt nicht mehr in einer alten Nachricht hängen (PR #538)
+
 ### v2.21.0-beta.3
 
 **Neue Funktionen**

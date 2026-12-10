@@ -325,6 +325,16 @@ Las extensiones siguientes son mantenidas y publicadas de forma independiente po
 
 ## Registro de cambios
 
+### v2.21.0-beta.4
+
+**Nuevas funciones**
+- **composer** Con la predicción de intención activada, cada conversación en primer o segundo plano genera y guarda una sugerencia al terminar una respuesta, y se muestra al volver sin hacer clic (#536)
+
+**Correcciones**
+- **subagents** Corregido que la conversación principal no recibiera el aviso cuando falla el primer intento tras terminar un subagente externo; ahora se conserva el error real (#540)
+- **sidebar** El nombre del proyecto ya no se repite en los títulos con fecha de creación cuando Antigravity 2.39 agrupa por proyecto (#537)
+- **edit** Enter y Esc vuelven a funcionar al editar mensajes en su sitio, y el cuadro de entrada ya no queda dentro de un mensaje anterior (PR #538)
+
 ### v2.21.0-beta.3
 
 **Nuevas funciones**
