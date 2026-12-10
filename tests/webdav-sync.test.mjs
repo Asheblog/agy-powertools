@@ -368,3 +368,11 @@ test('compact sidebar monitor setting syncs through WebDAV and survives snapshot
   assert.equal(settings.get().compact, false);
   assert.equal(settings.get()[key], true);
 });
+
+test('fileRevealClickModifier round-trips through WebDAV portable settings and strict validation', () => {
+  const portable = portableSettings({ ...DEFAULT_SETTINGS, fileRevealClickModifier: 'alt' });
+  assert.equal(portable.fileRevealClickModifier, 'alt');
+  assert.deepEqual(portableSettings({ fileRevealClickModifier: 'mod+shift' }, { strict: true }), { fileRevealClickModifier: 'mod+shift' });
+  assert.throws(() => portableSettings({ fileRevealClickModifier: 'ctrl' }, { strict: true }), { code: 'webdavSnapshot' });
+  assert.throws(() => portableSettings({ fileRevealClickModifier: true }, { strict: true }), { code: 'webdavSnapshot' });
+});
