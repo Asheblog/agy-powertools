@@ -56,7 +56,8 @@ test('MCP exposes the two team tools with the documented schemas', () => {
     'external_stop_worker',
     'external_worktree_action',
     'external_team_create',
-    'external_team_status'
+    'external_team_status',
+    'external_steer_worker'
   ]);
 
   const create = TOOLS.find(tool => tool.name === 'external_team_create');

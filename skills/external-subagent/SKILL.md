@@ -18,7 +18,7 @@ Use this skill to delegate local-codebase subtasks or second-opinion reviews dir
 
 ## 2. Available MCP Tools (`agy-powertools_external`)
 
-Call these 8 tools directly with `call_mcp_tool`:
+Call these 9 tools directly with `call_mcp_tool`:
 
 1. `external_list_workers`
    - Checks whether external subagents are enabled (`enabled: true/false`), inspects the user's configured default target, effort, model-override lock (`configured.allowModelOverride`), permission ceiling, and native reactive `wakeupCapability` (`enabled`, `nativePushAvailable`, `via`, `sidecarAvailable`, `preToolHookConfigured`), reports local OpenAI Codex availability plus its dynamic `codex.models` catalog (with exact case-sensitive slugs and per-model `supportedReasoningEfforts`), reports local Claude Code availability on demand (`includeClaudeCatalog: true` or when a `claude::*` target is configured), lists Direct-API providers, and returns live `activeWorkers` (with `runId` and `stillRunning: true`) and `recentWorkers` (with context window occupancy and output speed telemetry).
@@ -55,6 +55,11 @@ Call these 8 tools directly with `call_mcp_tool`:
 8. `external_team_status`
    - Inspects or deletes a Shared Task Team. Arguments are optional `teamId`, `conversationId`, `includeUnscoped`, and `action` (`"status"` default, or `"delete"`).
    - With `teamId` it returns one team with annotated `ready` and `blockedByFailed` task flags plus `members`, `messages`, and `summary`. With no `teamId` it lists recent teams as compact UI ready summaries. `action: "delete"` requires `teamId` and removes the team record.
+9. `external_steer_worker`
+   - Sends mid-flight guidance to a running Direct-API external worker without restarting it. Arguments are `sessionId` and `message` (required, up to 8000 characters), plus optional `replyTo` (a `questionId` from an `external_worker_question` wakeup).
+   - The worker receives the text as a `[Parent Guidance]` user turn before its next model step, so it keeps all context and finished work. With `replyTo`, the message also becomes the answer to that worker question and resumes the blocked worker immediately.
+   - Returns `{ ok: true, sessionId, queued, messageId, resolvedQuestionId, pendingSteeringCount, message }`. Error codes are `invalid-session-id`, `invalid-message`, `steer-direct-api-only`, `worker-not-running`, `steer-message-limit`, and `session-not-found`. Steering is Direct-API only; a finished worker returns `worker-not-running`, so continue it with `external_worker_run({ sessionId, prompt })` instead.
+   - Use it for real course corrections, scope changes, or answers only. Do not narrate routine progress into a running worker.
 
 ## 3. Shared Task Team Protocol (Direct-API only)
 
@@ -84,7 +89,17 @@ Call these 8 tools directly with `call_mcp_tool`:
   - `workspace-exec` uses `--permission-prompts none` and requires Claude Code CLI `>= 2.1.259`; older versions are explicitly rejected instead of passing unsupported flags.
   - Local Claude Code CLI inherits the user's configured local MCP servers and hooks (it is not an isolated sandbox). On follow-up resume, `full-access` automatically downgrades to `workspace-write` unless explicitly re-requested while the Settings ceiling still allows `full-access`.
 
-## 5. Zero-Polling Native Reactive Wakeup and Graceful `schedule` Fallback
+## 5. Mid-Flight Steering and Worker Questions
+
+Direct-API workers run with one extra tool, `ask_parent({ question, options?, waitMs? })`, and accept live guidance while they run.
+
+- **`ask_parent` discipline**: a worker calls it ONLY when genuinely blocked by requirement ambiguity it cannot resolve from the workspace, an architectural fork with real trade-offs, a missing external decision or credential, or an irreversible high-risk action. Workers are told never to call it for routine progress, minor formatting or naming choices, or facts they can verify locally with `list_dir`, `glob_files`, `search_files`, `read_file`, or `run_command`. Every question carries the evidence gathered so far plus concrete options when the choice is enumerable. Each run may ask at most 5 questions, one at a time, and its default wait is 180 seconds (max 600 seconds).
+- **`external_worker_question` wakeup**: while a worker waits, the owning conversation receives a `<SYSTEM_MESSAGE>` titled `External Worker Question` with `{ event: "external_worker_question", batchId, sessionId, runId, role, questionId, question, options }`. The batch id belongs to that one-shot question wake, not to the worker's completion batch, so answering a question never cancels or supersedes the completion wakeup you are still expecting.
+- **Answering**: call `external_steer_worker({ sessionId, message, replyTo: questionId })` to answer and resume the blocked worker in place, or `external_stop_worker({ sessionId })` to abort it. If a question wakeup reaches a conversation whose ownership cannot be host-verified, no wake is dispatched at all (`reason: "owner-unverified"`) rather than waking a guessed chat.
+- **Live guidance**: any queued steering message is injected into the worker as a single `[Parent Guidance]` (or `[User Guidance]`) user turn before its next model step. Workers treat those turns as authoritative mid-flight direction: adapt immediately, keep completed work, and never restart from scratch. A message that arrives while the worker is blocked on `ask_parent` is bound as that question's answer, and it is never injected a second time.
+- **Progress telemetry**: `external_list_workers`, `external_worker_run({ waitOnly: true })`, and `external_wait_workers` expose `pendingQuestion` (`null` or `{ id, question, options, createdAt }`) and `pendingSteeringCount` so the UI can show a blocked worker and queued guidance without polling the worker process.
+
+## 6. Zero-Polling Native Reactive Wakeup and Graceful `schedule` Fallback
 
 Antigravity enforces a hard 3-minute (`180s`) deadline per MCP tool call. External workers run in the background with a default `timeoutMs` of `7200000` (2 hours) and a maximum of `14400000` (4 hours). Codex has a 15-minute inactivity watchdog and Claude Code has a 90-second default watchdog. Override the inactivity watchdog with `idleTimeoutMs`.
 
@@ -101,7 +116,7 @@ Direct-API workers default to unlimited steps (`maxSteps: 0`). Pass a positive i
   - Prefer setting a single Antigravity native `schedule` timer (or a bounded `external_wait_workers` wait) and then checking with `external_wait_workers({ batchId })` or `external_worker_run({ sessionId, waitOnly: true })` instead of repeated 120s polling loops.
 - **Never re-send the prompt or treat `stillRunning: true` as a failure**: re-sending the prompt is unnecessary because the worker is still making progress in the background.
 
-## 6. Parallel Batch Workflow and Multi-Turn Follow-Ups
+## 7. Parallel Batch Workflow and Multi-Turn Follow-Ups
 
 - **Single background task**: call `external_worker_run({ prompt, cwd, role, permission })` (or add `async: true` to return immediately). If it returns `stillRunning: true` with `wakeArmed: true`, end your turn and wait for the wakeup `<SYSTEM_MESSAGE>`, then collect with `external_worker_run({ sessionId, waitOnly: true })` or `external_wait_workers({ batchId })`.
 - **Parallel batch workflow (zero-polling coalesced wakeup)**:
@@ -120,7 +135,7 @@ Direct-API workers default to unlimited steps (`maxSteps: 0`). Pass a positive i
 - **Follow-up on a finished session**: call `external_worker_run({ sessionId, prompt, cwd })` with a new prompt and the absolute workspace path. Direct-API replays persisted messages. Native Codex runs `codex exec resume` on the stored thread ID. Native Claude Code runs `claude --resume` on the stored session ID.
 - **Stopping a running worker**. Call `external_stop_worker({ sessionId, reason })` when the user asks to cancel a worker. If the MCP caller cannot verify the conversation, use Stop in the Powertools UI. Wait for shutdown before resuming the worker with new instructions.
 
-## 7. Permission Ceiling and Disabled State
+## 8. Permission Ceiling and Disabled State
 
 - External subagents run only when enabled in Powertools Settings (`externalSubagents: true`). When turned off, `external_ask` and `external_worker_run` return `{ ok: false, code: "disabled", error: "Powertools external subagents are disabled in Settings." }`.
 - Request the minimum permission needed. A local Codex or Claude Code worker starts with `full-access` only if Settings allows it and the call explicitly requests `permission: "full-access"`. With that ceiling, omitted permission defaults to `workspace-write`. Codex uses `danger-full-access` and Claude Code uses `--dangerously-skip-permissions` only for explicitly granted full access; both apply the current ceiling on resume, and Claude Code downgrades omitted resume permission from `full-access` to `workspace-write`. Direct API workers reject `full-access`.

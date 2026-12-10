@@ -27,6 +27,7 @@ import {
 import {
   allocateBatchId,
   allocateRunId,
+  armAndDispatchQuestionWake,
   createOrUpdateBatch,
   dispatchWakeViaSidecarOrLocal,
   evaluateBatchWakeup,
@@ -41,6 +42,7 @@ import {
   supersedeAutoSingleBatches,
   suppressBatchesForShutdown
 } from '../lib/external-wakeup.mjs';
+import { MAX_STEER_MESSAGE_CHARS } from '../lib/external-steering.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(__dirname, '..');
@@ -486,6 +488,29 @@ export const TOOLS = [
           description: '"status" (default) inspects a team or lists teams; "delete" removes the team record.'
         }
       },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'external_steer_worker',
+    description: 'Send mid-flight guidance to a running Direct-API external worker without restarting it. The worker receives your message as a [Parent Guidance] user turn before its next model step, and a message with replyTo answers the pending question that raised the external_worker_question wakeup so the worker resumes immediately. Use this only for real course corrections, scope changes, or answers to a worker question. It returns code "worker-not-running" once the worker finished, in which case continue it with external_worker_run({ sessionId, prompt }).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Session ID of the running Direct-API worker, as returned by external_worker_run or an external_worker_question wakeup.'
+        },
+        message: {
+          type: 'string',
+          description: `Guidance for the running worker (max ${MAX_STEER_MESSAGE_CHARS} characters). Be concrete and self-contained; the worker does not see this conversation.`
+        },
+        replyTo: {
+          type: 'string',
+          description: 'Optional questionId from an external_worker_question wakeup. When present, this message becomes the answer to that question and resumes the worker immediately.'
+        }
+      },
+      required: ['sessionId', 'message'],
       additionalProperties: false
     }
   }
@@ -1587,6 +1612,49 @@ export function createExternalAgentMcpServer({
     };
   }
 
+  async function handleSteerWorker(args) {
+    const settings = readExternalSubagentSettings(dataDir);
+    if (!settings.enabled || !settings.externalSubagents) {
+      return { ok: false, code: 'disabled', error: 'Powertools external subagents are disabled in Settings.' };
+    }
+    if (typeof service.steerWorker !== 'function') {
+      return { ok: false, code: 'steer-unsupported', error: 'This external agent service does not support live steering' };
+    }
+    const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    if (!sessionId) {
+      return {
+        ok: false,
+        code: 'invalid-session-id',
+        error: 'sessionId is required to steer a worker'
+      };
+    }
+    const message = typeof args.message === 'string' ? args.message : '';
+    if (!message.trim()) {
+      return { ok: false, code: 'invalid-message', error: 'message must be a non-empty string' };
+    }
+    if (message.trim().length > MAX_STEER_MESSAGE_CHARS) {
+      return {
+        ok: false,
+        code: 'invalid-message',
+        error: `message must be at most ${MAX_STEER_MESSAGE_CHARS} characters`
+      };
+    }
+    const replyTo = typeof args.replyTo === 'string' ? args.replyTo.trim() : '';
+
+    const steered = service.steerWorker({
+      sessionId,
+      message,
+      sender: 'parent',
+      replyTo
+    });
+    if (!steered?.ok) return steered;
+
+    // A question wake batch is one-shot: it is written as 'dispatching' and moved
+    // to 'sent' by the wake transport, so it can never re-dispatch. The worker's
+    // completion batch is deliberately left untouched here.
+    return steered;
+  }
+
   async function handleExternalWorkerRun(args, { signal, onProgress, meta = null }) {
     const waitOnly = args.waitOnly === true;
     const waitMs = normalizeWaitMs(args.waitMs, args.async === true);
@@ -1821,7 +1889,30 @@ export function createExternalAgentMcpServer({
       ...(args.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: args.idleTimeoutMs }),
       ...(typeof args.teamId === 'string' && args.teamId.trim() ? { teamId: args.teamId.trim() } : {}),
       ...(typeof args.memberName === 'string' && args.memberName.trim() ? { memberName: args.memberName.trim() } : {}),
-      onProgress: forwardProgress
+      onProgress: forwardProgress,
+      // ask_parent only makes sense when the owning conversation is reachable: a
+      // blocked question wakes that verified owner, which answers through
+      // external_steer_worker. Without a verified owner the worker keeps the plain
+      // workspace tool list instead of waiting for a wake nobody can receive.
+      ...(effectiveOwnerVerified ? {
+        allowAskParent: true,
+        onParentQuestion: questionEvent => armAndDispatchQuestionWake({
+          dataDir,
+          runtimeDir,
+          sessionId: questionEvent.sessionId || jobSessionId,
+          runId: questionEvent.runId || job.runId,
+          role: questionEvent.role || jobRole,
+          questionId: questionEvent.questionId,
+          question: questionEvent.question,
+          options: questionEvent.options,
+          ownerConversationId: job.verifiedOwnerId || '',
+          ownerVerified: true,
+          env,
+          fetchFn,
+          execFileFn,
+          now
+        }).catch(() => {})
+      } : {})
     };
 
     let rawPromise;
@@ -2064,6 +2155,8 @@ export function createExternalAgentMcpServer({
         payload = await handleExternalWaitWorkers(args, { signal });
       } else if (name === 'external_stop_worker') {
         payload = await handleStopWorker(args, { signal, meta: params?._meta });
+      } else if (name === 'external_steer_worker') {
+        payload = await handleSteerWorker(args);
       } else if (name === 'external_worktree_action') {
         if (typeof service.worktreeAction !== 'function') {
           payload = {

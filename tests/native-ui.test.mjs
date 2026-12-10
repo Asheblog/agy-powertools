@@ -19364,3 +19364,269 @@ test('disabling all composer and overview UI toggles unmounts residual ring, ove
 
   p.context.__agyPowertools.dispose();
 });
+test('external.workers.steer Host RPC forwards sessionId/message/replyTo as the user sender and degrades defensively', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { startNativeIntegration } = await import('../lib/native-host.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-steer-rpc-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  writeFileSync(portFile, '19622\n/devtools/browser/steer\n');
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes('/json/list')) {
+      return {
+        ok: true,
+        json: async () => [{
+          id: 'win-steer',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'https://127.0.0.1:45423/c/conv-steer',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:19622/devtools/page/win-steer'
+        }]
+      };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  let onEventHandler = null;
+  const replies = new Map();
+  let seq = 1;
+  const steerCalls = [];
+  const mockExternalAgent = {
+    async listWorkers() { return { ok: true, enabled: true, settings: {}, codex: { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] }, providers: [], activeWorkers: [], recentWorkers: [] }; },
+    getWorkerStatus() { return { ok: true, active: [], recent: [] }; },
+    steerWorker(input) {
+      steerCalls.push(input);
+      return {
+        ok: true,
+        sessionId: input.sessionId,
+        queued: true,
+        messageId: 'msg_1',
+        resolvedQuestionId: input.replyTo || '',
+        pendingSteeringCount: 1,
+        message: input.message
+      };
+    }
+  };
+
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      parseSessionData: () => ({ conversationId: 'conv-steer', requests: [], turns: [], contextWindow: {}, telemetry: {} }),
+      portFile,
+      dataDir: dir,
+      wsl: false,
+      onStatus() {},
+      discover: async () => [],
+      externalAgent: mockExternalAgent,
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(fn) { onEventHandler = fn; },
+        async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f-steer' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-steer' };
+          if (method === 'Runtime.evaluate') {
+            const expression = String(params.expression || '');
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.41.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+            if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
+          }
+          return { result: { value: true } };
+        }
+      })
+    });
+
+    await stop.ready;
+    await onEventHandler({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: 99, origin: 'https://127.0.0.1:45423', auxData: { isDefault: true, frameId: 'f-steer' } } }
+    });
+    const rpc = async (method, payload = {}) => {
+      const id = seq++;
+      await onEventHandler({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 99, payload: JSON.stringify({ id, method, ...payload }) }
+      });
+      return replies.get(id);
+    };
+
+    // Steer forwards trimmed sessionId/message/replyTo with sender pinned to 'user'
+    const steered = await rpc('external.workers.steer', { sessionId: '  sub_steer_1  ', message: '  use the safer path  ', replyTo: 'q_42' });
+    assert.equal(steered.ok, true);
+    assert.equal(steered.queued, true);
+    assert.equal(steered.messageId, 'msg_1');
+    assert.equal(steered.resolvedQuestionId, 'q_42');
+    assert.equal(steered.pendingSteeringCount, 1);
+    assert.deepEqual(steerCalls[0], { sessionId: 'sub_steer_1', message: 'use the safer path', sender: 'user', replyTo: 'q_42' });
+
+    // Missing replyTo normalizes to an empty string and still reports the worker reply
+    const plain = await rpc('external.workers.steer', { sessionId: 'sub_steer_1', message: 'keep going' });
+    assert.equal(plain.ok, true);
+    assert.deepEqual(steerCalls[1], { sessionId: 'sub_steer_1', message: 'keep going', sender: 'user', replyTo: '' });
+
+    // Non-string payload fields cannot leak into the backend call
+    const junk = await rpc('external.workers.steer', { sessionId: 42, message: { a: 1 }, replyTo: ['x'] });
+    assert.deepEqual(steerCalls[2], { sessionId: '', message: '', sender: 'user', replyTo: '' });
+    assert.equal(junk.ok, true);
+
+    assert.doesNotMatch(JSON.stringify({ steered, plain }), /[\u00b7\u2022\u2027\u30fb]/u);
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('external.workers.steer reports steer-unavailable when the backend has no steering service', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { startNativeIntegration } = await import('../lib/native-host.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-steer-legacy-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  writeFileSync(portFile, '19722\n/devtools/browser/steer-legacy\n');
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes('/json/list')) {
+      return {
+        ok: true,
+        json: async () => [{
+          id: 'win-steer-legacy',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'https://127.0.0.1:45523/c/conv-legacy',
+          webSocketDebuggerUrl: 'ws://127.0.0.1:19722/devtools/page/win-steer-legacy'
+        }]
+      };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  let onEventHandler = null;
+  const replies = new Map();
+  let seq = 1;
+  const legacyExternalAgent = {
+    async listWorkers() { return { ok: true, enabled: true, settings: {}, codex: { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] }, providers: [], activeWorkers: [], recentWorkers: [] }; },
+    getWorkerStatus() { return { ok: true, active: [], recent: [] }; }
+  };
+
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      parseSessionData: () => ({ conversationId: 'conv-legacy', requests: [], turns: [], contextWindow: {}, telemetry: {} }),
+      portFile,
+      dataDir: dir,
+      wsl: false,
+      onStatus() {},
+      discover: async () => [],
+      externalAgent: legacyExternalAgent,
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(fn) { onEventHandler = fn; },
+        async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f-legacy' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-legacy' };
+          if (method === 'Runtime.evaluate') {
+            const expression = String(params.expression || '');
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.40.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+            if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
+          }
+          return { result: { value: true } };
+        }
+      })
+    });
+
+    await stop.ready;
+    await onEventHandler({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: 111, origin: 'https://127.0.0.1:45523', auxData: { isDefault: true, frameId: 'f-legacy' } } }
+    });
+    const id = seq++;
+    await onEventHandler({
+      method: 'Runtime.bindingCalled',
+      params: { name: '__agyPowertoolsHost', executionContextId: 111, payload: JSON.stringify({ id, method: 'external.workers.steer', sessionId: 'sub_1', message: 'hi' }) }
+    });
+    const reply = replies.get(id);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.code, 'steer-unavailable');
+    assert.equal(reply.error, 'Steering service unavailable');
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('native-ui env exposes steerExternalWorker bridging external.workers.steer with a 10s timeout', async () => {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-origin-42';
+  const hostCalls = [];
+  const timeouts = [];
+  let env = null;
+  p.context.setTimeout = (_fn, ms) => { timeouts.push(ms); return timeouts.length; };
+  p.context.clearTimeout = () => {};
+  p.context.__agyNativeBindings = { markdown: function c4() { return null; }, k0: function k0() { return null; } };
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.router = () => ({ navigate: async () => {} });
+  const settings = { enabled: true, language: 'zh-CN' };
+  p.context.__agyInitialSettings = { ...settings };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    hostCalls.push(req);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, settings);
+      else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
+  };
+  vm.runInContext(source, p.context);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(typeof env.steerExternalWorker, 'function');
+
+  const startIdx = hostCalls.length;
+  timeouts.length = 0;
+  const steered = await env.steerExternalWorker('sub_1', 'steer now', 'q_9');
+  const calls = hostCalls.slice(startIdx);
+  assert.deepEqual(calls.map(c => c.method), ['external.workers.steer']);
+  assert.equal(calls[0].sessionId, 'sub_1');
+  assert.equal(calls[0].message, 'steer now');
+  assert.equal(calls[0].replyTo, 'q_9');
+  assert.deepEqual(timeouts.slice(0, 1), [10000]);
+  assert.equal(steered.ok, true);
+
+  // replyTo defaults to an empty string when omitted
+  timeouts.length = 0;
+  const startIdx2 = hostCalls.length;
+  await env.steerExternalWorker('sub_2', 'plain steer');
+  const call2 = hostCalls.slice(startIdx2)[0];
+  assert.equal(call2.method, 'external.workers.steer');
+  assert.equal(call2.replyTo, '');
+  assert.deepEqual(timeouts.slice(0, 1), [10000]);
+
+  // Existing external.workers.* order and timeouts stay untouched
+  timeouts.length = 0;
+  const startIdx3 = hostCalls.length;
+  await env.getExternalWorkerStatus({ sessionId: 'sub_1' });
+  await env.getExternalWorkerDetail('sub_1');
+  await env.sendExternalWorkerMessage('sub_1', 'hello', 'workspace-exec');
+  await env.abortExternalWorker('sub_1');
+  await env.clearExternalWorkers();
+  await env.deleteExternalWorker('sub_1');
+  await env.deleteExternalTeam('team_alpha');
+  assert.deepEqual(hostCalls.slice(startIdx3).map(c => c.method), [
+    'external.workers.status',
+    'external.workers.detail',
+    'external.workers.send',
+    'external.workers.abort',
+    'external.workers.clear',
+    'external.workers.delete',
+    'external.team.delete'
+  ]);
+  assert.deepEqual(timeouts.slice(0, 7), [10000, 10000, 15000, 10000, 10000, 10000, 10000]);
+
+  p.context.__agyPowertools.dispose();
+});

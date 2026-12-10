@@ -1122,7 +1122,8 @@ test('scripts/external-agent-mcp.mjs exposes six tools and enforces disabled sta
         'external_stop_worker',
         'external_worktree_action',
         'external_team_create',
-        'external_team_status'
+        'external_team_status',
+        'external_steer_worker'
       ]);
       const listTool = listToolsRes.result.tools.find(t => t.name === 'external_list_workers');
       const askTool = listToolsRes.result.tools.find(t => t.name === 'external_ask');
@@ -2197,7 +2198,8 @@ test('scripts/external-agent-mcp.mjs real stdio JSON-RPC supports fast 1-call co
         'external_stop_worker',
         'external_worktree_action',
         'external_team_create',
-        'external_team_status'
+        'external_team_status',
+        'external_steer_worker'
       ]);
 
       // 2. Fast worker completes in 1 call before waitMs
@@ -2464,7 +2466,8 @@ test('createExternalAgentMcpServer handles timeout decoupling, request cancellat
       'external_stop_worker',
       'external_worktree_action',
       'external_team_create',
-      'external_team_status'
+      'external_team_status',
+      'external_steer_worker'
     ]);
 
     // 1. Mock service tests: timeout defaults/clamping, detached signal, duplicate call coalescing, progress scoping, pruning

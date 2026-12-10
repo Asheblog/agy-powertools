@@ -86,8 +86,10 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
       'external_worktree_action',
       'external_team_create',
       'external_team_status',
+      'external_steer_worker',
       'mcp__agy-powertools_external__external_team_create',
-      'mcp_agy-powertools_external_external_team_status'
+      'mcp_agy-powertools_external_external_team_status',
+      'mcp__agy-powertools_external__external_steer_worker'
     ]) {
       assert.match(name, matcherRe);
     }
@@ -96,7 +98,8 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
       'mcp__other__read_file',
       'external_worker_run_backup',
       'external_team_create_backup',
-      'external_team_status_backup'
+      'external_team_status_backup',
+      'external_steer_worker_backup'
     ]) {
       assert.doesNotMatch(name, matcherRe);
     }
@@ -182,6 +185,9 @@ test('Issue #479: PreToolUse allows tools and records owners for Antigravity MCP
     assert.equal(canonicalToolName('external_team_status'), 'external_team_status');
     assert.equal(canonicalToolName('mcp__agy-powertools_external__external_team_create'), 'external_team_create');
     assert.equal(canonicalToolName('external_team_create_backup'), '');
+    assert.equal(canonicalToolName('external_steer_worker'), 'external_steer_worker');
+    assert.equal(canonicalToolName('mcp__agy-powertools_external__external_steer_worker'), 'external_steer_worker');
+    assert.equal(canonicalToolName('external_steer_worker_backup'), '');
     const claimsBeforeTeam = JSON.parse(readFileSync(claimPath, 'utf8')).claims.length;
     for (const payload of [
       {

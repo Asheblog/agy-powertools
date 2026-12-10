@@ -34,6 +34,9 @@ function recordClaimFromPayload(payload) {
   if (!conversationId) return;
   const { toolName, args } = matched;
   if (toolName === 'external_team_status') return;
+  // Steering targets a worker that is already running, so it must never require a
+  // fresh owner claim; the verified owner came from the launching tool call.
+  if (toolName === 'external_steer_worker') return;
   const action = typeof args.action === 'string' ? args.action.trim() : '';
   if (toolName === 'external_worktree_action' && !['merge', 'discard'].includes(action)) return;
   recordOwnerClaim({
