@@ -14,6 +14,7 @@ import {
   failTeamTask,
   getTeam,
   listTeams,
+  MAX_AUTO_WAKES_PER_MEMBER,
   MAX_MESSAGE_BODY_CHARS,
   MAX_MESSAGES_PER_MEMBER,
   MAX_TEAM_MESSAGES,
@@ -22,6 +23,7 @@ import {
   normalizeSafeTaskId,
   normalizeSafeTeamId,
   readTeamInbox,
+  recordTeamMemberAutoWake,
   registerTeamMember,
   reopenTeamTasks,
   sendTeamMessage,
@@ -576,6 +578,62 @@ test('point-to-point mailbox delivers, marks unread, and rejects broadcast, self
   }
 });
 
+test('sendTeamMessage reports the recipient record and recordTeamMemberAutoWake caps the budget', t => {
+  const { dir: dataDir, clean } = makeTempDir('agy-team-autowake-');
+  t.after(clean);
+  const teamId = 'team_autowake';
+  const clock = makeClock();
+  createTeam({ dataDir, teamId, title: 'Auto wake', tasks: [{ id: 't1', title: 'One' }], now: clock.now });
+
+  // An unknown recipient is a plain null: nothing to wake.
+  const unknown = sendTeamMessage({ dataDir, teamId, from: 'alpha', to: 'ghost', body: 'note', now: clock.now });
+  assert.equal(unknown.ok, true, unknown.error);
+  assert.equal(unknown.recipient, null);
+
+  // A registered recipient travels back with the message so the host can resume it.
+  registerTeamMember({
+    dataDir, teamId, memberName: 'beta', sessionId: 'ext_beta', role: 'Verifier', status: 'completed', now: clock.now
+  });
+  const sent = sendTeamMessage({ dataDir, teamId, from: 'alpha', to: 'beta', body: 'Bug found', now: clock.now });
+  assert.equal(sent.ok, true, sent.error);
+  assert.deepEqual(sent.recipient, {
+    name: 'beta', sessionId: 'ext_beta', status: 'completed', role: 'Verifier', autoWakeCount: 0
+  });
+
+  // The wake budget is charged atomically and caps at MAX_AUTO_WAKES_PER_MEMBER.
+  assert.equal(MAX_AUTO_WAKES_PER_MEMBER, 4);
+  for (let i = 1; i <= MAX_AUTO_WAKES_PER_MEMBER; i++) {
+    const charged = recordTeamMemberAutoWake({ dataDir, teamId, memberName: 'beta', sessionId: 'ext_beta', now: clock.now });
+    assert.equal(charged.ok, true, charged.error);
+    assert.equal(charged.autoWakeCount, i);
+    assert.equal(charged.maxAutoWakes, MAX_AUTO_WAKES_PER_MEMBER);
+  }
+  const capped = recordTeamMemberAutoWake({ dataDir, teamId, memberName: 'beta', sessionId: 'ext_beta', now: clock.now });
+  assert.equal(capped.ok, false);
+  assert.equal(capped.code, 'auto-wake-limit');
+  assert.equal(capped.autoWakeCount, MAX_AUTO_WAKES_PER_MEMBER);
+  assert.equal(capped.maxAutoWakes, MAX_AUTO_WAKES_PER_MEMBER);
+
+  // The counter survives a re-registration, a status update, and a team read.
+  registerTeamMember({ dataDir, teamId, memberName: 'beta', sessionId: 'ext_beta', status: 'running', now: clock.now });
+  updateTeamMemberStatus({ dataDir, teamId, memberName: 'beta', sessionId: 'ext_beta', status: 'idle', now: clock.now });
+  assert.equal(getTeam({ dataDir, teamId }).team.members.find(m => m.name === 'beta').autoWakeCount, MAX_AUTO_WAKES_PER_MEMBER);
+  assert.equal(listTeams({ dataDir }).teams[0].members.find(m => m.name === 'beta').autoWakeCount, MAX_AUTO_WAKES_PER_MEMBER);
+  const afterCap = sendTeamMessage({ dataDir, teamId, from: 'alpha', to: 'beta', body: 'still capped', now: clock.now });
+  assert.equal(afterCap.recipient.autoWakeCount, MAX_AUTO_WAKES_PER_MEMBER);
+
+  // An explicit lower ceiling is honored, and a missing member is reported cleanly.
+  assert.equal(
+    recordTeamMemberAutoWake({ dataDir, teamId, memberName: 'beta', maxAutoWakes: 2, now: clock.now }).code,
+    'auto-wake-limit'
+  );
+  assert.equal(
+    recordTeamMemberAutoWake({ dataDir, teamId, memberName: 'ghost', now: clock.now }).code,
+    'member-not-found'
+  );
+  assert.equal(recordTeamMemberAutoWake({ dataDir, teamId, memberName: '../bad', now: clock.now }).code, 'invalid-member-name');
+});
+
 test('default mailbox caps allow full technical handoffs while still bounding runaway loops', () => {
   const tmp = makeTempDir();
   try {
@@ -780,6 +838,7 @@ test('member registration, team listing, and deletion behave like the UI expects
       role: 'Alpha Worker',
       status: 'running',
       sentCount: 0,
+      autoWakeCount: 0,
       joinedAt: registered.member.joinedAt,
       updatedAt: registered.member.updatedAt
     });
@@ -1455,4 +1514,542 @@ test('getWorkspaceToolDefinitions stays byte-identical while team tools are addi
   }
   // A fresh array each call so callers can never mutate the shared list.
   assert.notEqual(getTeamToolDefinitions(), teamTools);
+});
+
+test('team_send_message exposes the optional wakeIfStopped flag and the protocol documents auto-wake', () => {
+  const sendDef = getTeamToolDefinitions().find(tool => tool.name === 'team_send_message');
+  assert.equal(sendDef.parameters.properties.wakeIfStopped.type, 'boolean');
+  assert.match(sendDef.parameters.properties.wakeIfStopped.description, /automatically resume the recipient teammate in-place/);
+  assert.match(sendDef.parameters.properties.wakeIfStopped.description, /FYI/);
+  assert.deepEqual(sendDef.parameters.required, ['to', 'body']);
+});
+
+test('a stopped backend-eng is auto-woken by team_send_message, reads [Team Inbox], and applies the fix', { timeout: 120_000 }, async t => {
+  const tmp = makeTempDir('agy-team-autowake-e2e-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const ws = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, 'a.mjs'), 'export const a = 1;\n', 'utf8');
+  writeFileSync(join(ws, 'b.mjs'), 'export const b = 1;\n', 'utf8');
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  const bugReport = 'Bug found in a.mjs: it exports `a` but the contract needs `name`. Fix it now.';
+  createTeam({
+    dataDir,
+    teamId: 'team_wake',
+    title: 'Auto wake',
+    goal: 'backend-eng ships t-backend, verifier finds a defect and hands it back',
+    conversationId: 'conv-wake',
+    cwd: ws,
+    tasks: [
+      { id: 't-backend', title: 'Write module A', writeScopes: ['a.mjs'], assignedTo: 'backend-eng' },
+      { id: 't-verify-e2e', title: 'Verify module A', blockedBy: ['t-backend'], writeScopes: ['b.mjs'], assignedTo: 'verifier' }
+    ]
+  });
+
+  const backendInboxTurns = [];
+  const verifierSendResults = [];
+  // The first backend run is a claim+complete; the auto-woken run keeps its own
+  // turn counter because a cold resume replays the whole persisted transcript.
+  let backendWoken = false;
+  let backendWakeTurns = 0;
+  const autoWakeEvents = [];
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    onAutoWokenWorker: event => autoWakeEvents.push(event),
+    completeAgentTurnFn: async callOpts => {
+      const system = String(callOpts.system || '');
+      const isBackend = system.includes('as member backend-eng');
+      const isVerifier = system.includes('as member verifier');
+      assert.equal(isBackend || isVerifier, true, 'every worker must receive the team protocol system prompt');
+      const turn = callOpts.messages.filter(message => message.role === 'assistant').length;
+
+      if (isBackend) {
+        // The injected inbox turn stays in the transcript, so record it once.
+        const inboxTurn = callOpts.messages.find(
+          message => message.role === 'user' && String(message.content).startsWith('[Team Inbox for backend-eng]')
+        );
+        if (inboxTurn && !backendWoken) {
+          backendInboxTurns.push(String(inboxTurn.content));
+          backendWoken = true;
+        }
+        if (!backendWoken) {
+          if (turn === 0) {
+            return { ok: true, text: 'Claiming t-backend.', toolCalls: [{ id: 'w1', name: 'team_claim_task', arguments: { taskId: 't-backend' } }] };
+          }
+          if (turn === 1) {
+            return { ok: true, text: 'Completing t-backend.', toolCalls: [{ id: 'w2', name: 'team_complete_task', arguments: { taskId: 't-backend', resultSummary: 'Wrote a.mjs' } }] };
+          }
+          return { ok: true, text: 'Backend work is done.', toolCalls: [] };
+        }
+        // Woken run: anchor on its own turn counter, never on the replayed history.
+        backendWakeTurns += 1;
+        if (backendWakeTurns === 1) {
+          return { ok: true, text: 'Applying the reported fix.', toolCalls: [{ id: 'w3', name: 'write_file', arguments: { path: 'a.mjs', content: 'export const name = 1;\n' } }] };
+        }
+        return { ok: true, text: 'Fix applied and verified against the contract.', toolCalls: [] };
+      }
+
+      if (turn === 0) {
+        return { ok: true, text: 'Claiming t-verify-e2e.', toolCalls: [{ id: 'v1', name: 'team_claim_task', arguments: { taskId: 't-verify-e2e' } }] };
+      }
+      if (turn === 1) {
+        return {
+          ok: true,
+          text: 'Verification failed; handing the defect back.',
+          toolCalls: [
+            { id: 'v2', name: 'team_fail_task', arguments: { taskId: 't-verify-e2e', error: 'a.mjs does not export name' } },
+            { id: 'v3', name: 'team_send_message', arguments: { to: 'backend-eng', taskId: 't-backend', body: bugReport } }
+          ]
+        };
+      }
+      if (turn === 2) {
+        for (const message of callOpts.messages.filter(entry => entry.role === 'tool')) {
+          try {
+            const payload = JSON.parse(message.content);
+            if (payload?.message?.to === 'backend-eng') verifierSendResults.push(payload);
+          } catch {}
+        }
+        return { ok: true, text: 'Defect handed back.', toolCalls: [] };
+      }
+      return { ok: true, text: 'Verifier finished.', toolCalls: [] };
+    }
+  });
+
+  const backend = await service.runWorker({
+    prompt: 'Own t-backend.',
+    role: 'Backend Engineer',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId: 'team_wake',
+    memberName: 'backend-eng'
+  });
+  assert.equal(backend.ok, true, backend.error);
+  assert.equal(backend.memberName, 'backend-eng');
+
+  // The backend worker is finished (completed) before the defect is reported.
+  const afterBackend = getTeam({ dataDir, teamId: 'team_wake' }).team;
+  assert.equal(afterBackend.members.find(member => member.name === 'backend-eng').status, 'completed');
+  assert.equal(afterBackend.tasks.find(task => task.id === 't-backend').status, 'completed');
+
+  const verifier = await service.runWorker({
+    prompt: 'Own t-verify-e2e.',
+    role: 'Verifier',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId: 'team_wake',
+    memberName: 'verifier'
+  });
+  assert.equal(verifier.ok, true, verifier.error);
+  assert.equal(verifier.memberName, 'verifier');
+
+  // team_send_message reported the automatic wake on the tool result.
+  assert.equal(verifierSendResults.length, 1);
+  const sendResult = verifierSendResults[0];
+  assert.equal(sendResult.recipientWoken, true, 'team_send_message must report recipientWoken: true');
+  assert.equal(sendResult.recipientWakeReason, 'woken');
+  assert.equal(sendResult.recipientSessionId, backend.sessionId);
+  assert.equal(typeof sendResult.recipientRunId, 'string');
+  assert.ok(sendResult.recipientRunId.length > 0);
+  assert.equal(sendResult.message.body, bugReport);
+  assert.equal(sendResult.recipient.status, 'completed');
+
+  // The tool-call log records that the send woke a stopped teammate.
+  const verifierDetail = service.getSessionDetail({ sessionId: verifier.sessionId });
+  const sendCall = verifierDetail.session.turns
+    .flatMap(turn => turn.steps || [])
+    .flatMap(step => step.toolCalls || [])
+    .find(call => call.name === 'team_send_message');
+  assert.equal(sendCall?.summary, 'message to backend-eng (woke teammate)');
+
+  // The auto-woken worker was surfaced to the host for background tracking.
+  assert.equal(autoWakeEvents.length, 1);
+  const wakeEvent = autoWakeEvents[0];
+  assert.equal(wakeEvent.sessionId, backend.sessionId);
+  assert.equal(wakeEvent.teamId, 'team_wake');
+  assert.equal(wakeEvent.memberName, 'backend-eng');
+  assert.equal(wakeEvent.role, 'Backend Engineer');
+  assert.equal(wakeEvent.runId, sendResult.recipientRunId);
+  await wakeEvent.promise;
+
+  // The stopped teammate cold-resumed in place and saw the full message.
+  assert.equal(backendWoken, true, 'backend-eng must be auto-woken for the defect report');
+  assert.equal(backendInboxTurns.length, 1);
+  assert.equal(backendInboxTurns[0], '[Team Inbox for backend-eng]\n- from verifier [t-backend]: ' + bugReport);
+
+  // The fix actually landed in the workspace.
+  assert.equal(readFileSync(join(ws, 'a.mjs'), 'utf8'), 'export const name = 1;\n');
+
+  const finalTeam = getTeam({ dataDir, teamId: 'team_wake' }).team;
+  assert.equal(finalTeam.members.find(member => member.name === 'backend-eng').autoWakeCount, 1);
+  // The woken worker drained the inbox, so nothing is left unread forever.
+  assert.equal(finalTeam.messages[0].readAt !== null, true);
+  assert.equal(finalTeam.messages[0].body, bugReport);
+});
+
+test('an auto-woken verifier re-claims its failed t-verify-e2e task and drives the team to completed', { timeout: 120_000 }, async t => {
+  const tmp = makeTempDir('agy-team-autowake-reverify-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const ws = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, 'a.mjs'), 'export const name = 1;\n', 'utf8');
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  createTeam({
+    dataDir,
+    teamId: 'team_reverify',
+    title: 'Re-verify',
+    goal: 'backend-eng hands the fix back to the stopped verifier',
+    conversationId: 'conv-reverify',
+    cwd: ws,
+    tasks: [
+      { id: 't-backend', title: 'Write module A', writeScopes: ['a.mjs'], assignedTo: 'backend-eng' },
+      { id: 't-verify-e2e', title: 'Verify module A', blockedBy: ['t-backend'], assignedTo: 'verifier' }
+    ]
+  });
+
+  const verifierInboxTurns = [];
+  const autoWakeEvents = [];
+  // A cold resume replays history, so the raw assistant turn count cannot tell the
+  // failed verification from the re-verification. Anchor on tool results instead.
+  let backendStep = 0;
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    onAutoWokenWorker: event => autoWakeEvents.push(event),
+    completeAgentTurnFn: async callOpts => {
+      const system = String(callOpts.system || '');
+      const isBackend = system.includes('as member backend-eng');
+      const isVerifier = system.includes('as member verifier');
+      const turn = callOpts.messages.filter(message => message.role === 'assistant').length;
+
+      if (isVerifier) {
+        const inboxTurn = callOpts.messages.find(
+          message => message.role === 'user' && String(message.content).startsWith('[Team Inbox for verifier]')
+        );
+        const inboxText = inboxTurn ? String(inboxTurn.content) : '';
+        if (inboxText && verifierInboxTurns.at(-1) !== inboxText) verifierInboxTurns.push(inboxText);
+        // A cold resume replays the whole persisted transcript, so only the turns
+        // produced after the newest wake prompt belong to this run.
+        const wakeIndex = callOpts.messages.findLastIndex(
+          message => message.role === 'user' && String(message.content).startsWith('You were automatically woken')
+        );
+        const wokenRun = wakeIndex >= 0;
+        const runMessages = wokenRun ? callOpts.messages.slice(wakeIndex) : callOpts.messages;
+        const runPayloads = runMessages
+          .filter(message => message.role === 'tool')
+          .map(message => { try { return JSON.parse(message.content); } catch { return null; } })
+          .filter(Boolean);
+        const claimedThisRun = runPayloads.find(payload => payload?.task?.id === 't-verify-e2e');
+        const completedThisRun = runPayloads.find(
+          payload => payload?.task?.id === 't-verify-e2e' && payload?.task?.status === 'completed'
+        );
+
+        if (!wokenRun) {
+          if (!claimedThisRun) {
+            return { ok: true, text: 'Claiming t-verify-e2e.', toolCalls: [{ id: 'r1a', name: 'team_claim_task', arguments: { taskId: 't-verify-e2e' } }] };
+          }
+          if (runPayloads.some(payload => payload?.task?.status === 'failed')) {
+            return { ok: true, text: 'Verifier stopped after reporting the defect.', toolCalls: [] };
+          }
+          return { ok: true, text: 'Verification failed.', toolCalls: [{ id: 'r1b', name: 'team_fail_task', arguments: { taskId: 't-verify-e2e', error: 'a.mjs does not export name' } }] };
+        }
+
+        // The verifier failed t-verify-e2e in its first run, so the re-verify run
+        // can only succeed if the auto-wake reopened the task back to pending.
+        if (!claimedThisRun) {
+          return { ok: true, text: 'Re-claiming t-verify-e2e.', toolCalls: [{ id: 'r2a', name: 'team_claim_task', arguments: { taskId: 't-verify-e2e' } }] };
+        }
+        assert.equal(claimedThisRun.ok, true, `re-claim must succeed after the auto-reopen: ${claimedThisRun.error || ''}`);
+        if (completedThisRun) return { ok: true, text: 'Verifier finished.', toolCalls: [] };
+        return { ok: true, text: 'Re-verification passed.', toolCalls: [{ id: 'r2b', name: 'team_complete_task', arguments: { taskId: 't-verify-e2e', resultSummary: 'Re-verified a.mjs exports name' } }] };
+      }
+
+      if (isBackend) {
+        backendStep += 1;
+        if (backendStep === 1) {
+          return { ok: true, text: 'Claiming t-backend.', toolCalls: [{ id: 'b1', name: 'team_claim_task', arguments: { taskId: 't-backend' } }] };
+        }
+        if (backendStep === 2) {
+          return { ok: true, text: 'Completing t-backend.', toolCalls: [{ id: 'b2', name: 'team_complete_task', arguments: { taskId: 't-backend', resultSummary: 'Wrote a.mjs' } }] };
+        }
+        // The fix notice is sent by the test through service.sendTeamMessage once the
+        // verifier has actually failed and stopped.
+        return { ok: true, text: 'Backend finished.', toolCalls: [] };
+      }
+      throw new Error('unknown member');
+    }
+  });
+
+  const backend = await service.runWorker({
+    prompt: 'Own t-backend.',
+    role: 'Backend Engineer',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId: 'team_reverify',
+    memberName: 'backend-eng'
+  });
+  assert.equal(backend.ok, true, backend.error);
+  assert.equal(autoWakeEvents.length, 0, 'a first run has no stopped recipient to wake');
+
+  // The verifier now runs, fails its verification task, and exits stopped.
+  const verifier = await service.runWorker({
+    prompt: 'Own t-verify-e2e.',
+    role: 'Verifier',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId: 'team_reverify',
+    memberName: 'verifier'
+  });
+  assert.equal(verifier.ok, true, verifier.error);
+  const failedTeam = getTeam({ dataDir, teamId: 'team_reverify' }).team;
+  assert.equal(failedTeam.tasks.find(task => task.id === 't-verify-e2e').status, 'failed');
+  assert.equal(failedTeam.members.find(member => member.name === 'verifier').status, 'completed');
+  assert.equal(verifierInboxTurns.length, 0, 'nothing was addressed to the verifier yet');
+
+  // The stopped verifier now receives a fix notice and is auto-woken in place.
+  const notice = service.sendTeamMessage({
+    teamId: 'team_reverify',
+    from: 'backend-eng',
+    to: 'verifier',
+    taskId: 't-verify-e2e',
+    body: 'The defect is fixed. Re-claim t-verify-e2e and verify again.'
+  });
+  assert.equal(notice.ok, true, notice.error);
+  assert.equal(notice.recipientWoken, true, notice.recipientWakeReason);
+  assert.equal(notice.recipientWakeReason, 'woken');
+  assert.equal(notice.recipientSessionId, verifier.sessionId);
+
+  // The failed verification task was reopened to pending BEFORE the resume.
+  const reopenedTeam = getTeam({ dataDir, teamId: 'team_reverify' }).team;
+  assert.equal(reopenedTeam.tasks.find(task => task.id === 't-verify-e2e').status, 'pending');
+  assert.equal(reopenedTeam.tasks.find(task => task.id === 't-verify-e2e').owner, null);
+  assert.equal(reopenedTeam.status, 'active');
+
+  assert.equal(autoWakeEvents.length, 1);
+  const wakeEvent = autoWakeEvents[0];
+  assert.equal(wakeEvent.sessionId, verifier.sessionId);
+  assert.equal(wakeEvent.memberName, 'verifier');
+  assert.equal(wakeEvent.role, 'Verifier');
+  await wakeEvent.promise;
+
+  assert.equal(verifierInboxTurns.length, 1);
+  assert.equal(
+    verifierInboxTurns[0],
+    '[Team Inbox for verifier]\n- from backend-eng [t-verify-e2e]: The defect is fixed. Re-claim t-verify-e2e and verify again.'
+  );
+
+  const finalTeam = getTeam({ dataDir, teamId: 'team_reverify' }).team;
+  assert.equal(finalTeam.tasks.find(task => task.id === 't-verify-e2e').status, 'completed');
+  assert.equal(finalTeam.tasks.find(task => task.id === 't-verify-e2e').resultSummary, 'Re-verified a.mjs exports name');
+  assert.equal(finalTeam.tasks.find(task => task.id === 't-backend').status, 'completed');
+  assert.equal(finalTeam.status, 'completed');
+  assert.equal(finalTeam.members.find(member => member.name === 'verifier').autoWakeCount, 1);
+});
+
+test('auto-wake guards: wakeIfStopped false, user aborts, and the per-member wake cap', { timeout: 120_000 }, async t => {
+  const tmp = makeTempDir('agy-team-autowake-guards-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const ws = join(tmp.dir, 'ws');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_team::gpt-team',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  createTeam({
+    dataDir,
+    teamId: 'team_guards',
+    title: 'Guards',
+    conversationId: 'conv-guards',
+    cwd: ws,
+    tasks: [
+      { id: 't-alpha', title: 'Alpha work', assignedTo: 'alpha' },
+      { id: 't-beta', title: 'Beta work', assignedTo: 'beta' },
+      { id: 't-gamma', title: 'Gamma work', assignedTo: 'gamma' }
+    ]
+  });
+
+  const wakeEvents = [];
+  let wakeTurns = 0;
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    onAutoWokenWorker: event => wakeEvents.push(event),
+    completeAgentTurnFn: async () => {
+      wakeTurns += 1;
+      return { ok: true, text: 'Nothing to do.', toolCalls: [] };
+    }
+  });
+
+  const startAndFinish = async memberName => {
+    const run = await service.runWorker({
+      prompt: `Own ${memberName} work.`,
+      role: `${memberName} Worker`,
+      cwd: ws,
+      permission: 'workspace-write',
+      teamId: 'team_guards',
+      memberName
+    });
+    assert.equal(run.ok, true, run.error);
+    return run;
+  };
+
+  const alpha = await startAndFinish('alpha');
+  const beta = await startAndFinish('beta');
+  const gamma = await startAndFinish('gamma');
+  assert.equal(wakeEvents.length, 0);
+  assert.equal(wakeTurns, 3, 'each first run executes exactly one turn');
+
+  // 1. wakeIfStopped: false sends the message but never resumes the teammate.
+  const fyi = service.sendTeamMessage({
+    teamId: 'team_guards',
+    from: 'alpha',
+    to: 'beta',
+    body: 'FYI only: no action needed, my work already matches yours.',
+    wakeIfStopped: false
+  });
+  assert.equal(fyi.ok, true, fyi.error);
+  assert.equal(fyi.recipientWoken, false);
+  assert.equal(fyi.recipientWakeReason, 'wake-disabled');
+  assert.equal(wakeEvents.length, 0, 'wakeIfStopped: false must not spawn a worker');
+  assert.equal(wakeTurns, 3);
+
+  // The same flag on the worker tool surface reaches the auto-wake decision.
+  let toolCallIndex = 0;
+  const toolService = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    onAutoWokenWorker: event => wakeEvents.push(event),
+    completeAgentTurnFn: async callOpts => {
+      toolCallIndex += 1;
+      if (toolCallIndex === 1) {
+        return {
+          ok: true,
+          text: 'Sending an FYI note.',
+          toolCalls: [{
+            id: 'f1',
+            name: 'team_send_message',
+            arguments: { to: 'beta', body: 'Informational only: no action needed from you.', wakeIfStopped: false }
+          }]
+        };
+      }
+      const sendPayload = callOpts.messages
+        .filter(message => message.role === 'tool')
+        .map(message => { try { return JSON.parse(message.content); } catch { return null; } })
+        .find(payload => payload?.message?.to === 'beta');
+      assert.equal(sendPayload?.recipientWoken, false);
+      assert.equal(sendPayload?.recipientWakeReason, 'wake-disabled');
+      return { ok: true, text: 'Noted.', toolCalls: [] };
+    }
+  });
+  const toolFyi = await toolService.runWorker({
+    prompt: 'Tell beta this is informational only.',
+    role: 'Alpha Worker',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId: 'team_guards',
+    memberName: 'alpha'
+  });
+  assert.equal(toolFyi.ok, true, toolFyi.error);
+  assert.equal(wakeEvents.length, 0, 'wakeIfStopped: false on the tool call must not spawn a worker');
+  const afterFyi = getTeam({ dataDir, teamId: 'team_guards' }).team;
+  assert.equal(afterFyi.messages.length, 2, 'both FYI notes were still delivered');
+  assert.equal(afterFyi.members.find(member => member.name === 'beta').autoWakeCount, 0);
+  assert.equal(afterFyi.messages[0].readAt, null, 'an FYI stays unread until the member runs again');
+
+  // 2. A user-aborted worker is never auto-woken.
+  const abortMarkerDir = join(dataDir, 'external-workers', 'abort');
+  mkdirSync(abortMarkerDir, { recursive: true });
+  writeFileSync(join(abortMarkerDir, gamma.sessionId), JSON.stringify({ sessionId: gamma.sessionId, abortedAt: Date.now() }), 'utf8');
+  const abortedSend = service.sendTeamMessage({
+    teamId: 'team_guards',
+    from: 'alpha',
+    to: 'gamma',
+    body: 'Please fix the module you were working on before the abort.'
+  });
+  assert.equal(abortedSend.ok, true, abortedSend.error);
+  assert.equal(abortedSend.recipientWoken, false);
+  assert.equal(abortedSend.recipientWakeReason, 'aborted');
+  assert.equal(wakeEvents.length, 0, 'an aborted worker must never be resurrected');
+  assert.equal(wakeTurns, 3);
+  assert.equal(getTeam({ dataDir, teamId: 'team_guards' }).team.members.find(m => m.name === 'gamma').autoWakeCount, 0);
+  rmSync(join(abortMarkerDir, gamma.sessionId), { force: true });
+
+  // 3. The 5th auto-wake hits the cap of MAX_AUTO_WAKES_PER_MEMBER (4).
+  const wokenReasons = [];
+  for (let i = 1; i <= MAX_AUTO_WAKES_PER_MEMBER + 1; i++) {
+    const sent = service.sendTeamMessage({
+      teamId: 'team_guards',
+      from: 'alpha',
+      to: 'beta',
+      body: `Concrete defect report ${i}: the contract in t-beta is still wrong.`
+    });
+    assert.equal(sent.ok, true, sent.error);
+    wokenReasons.push(sent.recipientWakeReason);
+    if (i <= MAX_AUTO_WAKES_PER_MEMBER) {
+      assert.equal(sent.recipientWoken, true, `wake ${i} must succeed: ${sent.recipientWakeReason}`);
+      assert.equal(sent.recipientSessionId, beta.sessionId);
+      await wakeEvents.at(-1)?.promise;
+    }
+  }
+  assert.deepEqual(wokenReasons, ['woken', 'woken', 'woken', 'woken', 'auto-wake-limit']);
+  assert.equal(wakeEvents.length, MAX_AUTO_WAKES_PER_MEMBER, 'exactly 4 spawns, the 5th is refused');
+  assert.equal(
+    getTeam({ dataDir, teamId: 'team_guards' }).team.members.find(m => m.name === 'beta').autoWakeCount,
+    MAX_AUTO_WAKES_PER_MEMBER
+  );
+
+  // 4. A recipient with no persisted session record cannot be resumed at all.
+  createTeam({
+    dataDir,
+    teamId: 'team_guards_ghost',
+    title: 'Ghost',
+    conversationId: 'conv-ghost',
+    tasks: [{ id: 't-ghost', title: 'Ghost work' }]
+  });
+  registerTeamMember({
+    dataDir, teamId: 'team_guards_ghost', memberName: 'ghost', sessionId: 'ext_ghost_missing', status: 'idle'
+  });
+  const ghostSend = service.sendTeamMessage({
+    teamId: 'team_guards_ghost',
+    from: 'alpha',
+    to: 'ghost',
+    body: 'You have no persisted session, so nothing can be resumed here.'
+  });
+  assert.equal(ghostSend.ok, true, ghostSend.error);
+  assert.equal(ghostSend.recipientWoken, false);
+  assert.equal(ghostSend.recipientWakeReason, 'not-resumable');
+  assert.equal(wakeEvents.length, MAX_AUTO_WAKES_PER_MEMBER);
+
+  // 5. A recipient that never joined the board reports no session to wake.
+  const unjoined = service.sendTeamMessage({
+    teamId: 'team_guards',
+    from: 'alpha',
+    to: 'nobody',
+    body: 'No such teammate exists on this board at all.'
+  });
+  assert.equal(unjoined.ok, true, unjoined.error);
+  assert.equal(unjoined.recipient, null);
+  assert.equal(unjoined.recipientWoken, false);
+  assert.equal(unjoined.recipientWakeReason, 'no-recipient-session');
 });

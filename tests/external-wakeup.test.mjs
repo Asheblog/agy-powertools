@@ -24,6 +24,7 @@ import {
   reconcileDeadWorkerBatches,
   recordBatchMemberResult,
   recordOwnerClaim,
+  reopenArmedBatchMember,
   resolveVerifiedWakeOwner,
   sendAgentApiWakeMessage
 } from '../lib/external-wakeup.mjs';
@@ -1497,4 +1498,107 @@ test('Graceful schedule fallback reasons and local agentapi fallback when Sideca
   const parsedSafe = JSON.parse(safeEnv.split('\n').find(l => l.startsWith('{')));
   assert.ok(parsedSafe.ready[0].role.length <= 60);
   assert.equal(/[\r\n\t]/.test(parsedSafe.ready[0].role), false);
+});
+
+test('reopenArmedBatchMember moves a finished session back to pending on armed batches only', t => {
+  const tmp = makeTempDir('agy-wakeup-reopen-');
+  t.after(() => tmp.clean());
+  const dataDir = join(tmp.dir, 'data');
+  const reawakened = 'ext_reawakened';
+  const peer = 'ext_peer';
+
+  // 1. An armed until:"all" batch that already recorded this member as ready.
+  createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_armed_all',
+    members: [{ sessionId: reawakened, runId: 'run_old' }, { sessionId: peer, runId: 'run_peer' }],
+    until: 'all',
+    ownerConversationId: 'conv-owner',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  recordBatchMemberResult({
+    dataDir, batchId: 'batch_armed_all', member: { sessionId: reawakened }, status: 'completed', runId: 'run_old'
+  });
+  const beforeReopen = readBatch({ dataDir, batchId: 'batch_armed_all' });
+  assert.equal(beforeReopen.ready.length, 1);
+  assert.equal(beforeReopen.ready[0].sessionId, reawakened);
+  assert.equal(beforeReopen.state, 'armed');
+
+  const reopened = reopenArmedBatchMember({ dataDir, sessionId: reawakened, runId: 'run_new' });
+  assert.equal(reopened.ok, true);
+  assert.deepEqual(reopened.reopenedBatchIds, ['batch_armed_all']);
+
+  const afterReopen = readBatch({ dataDir, batchId: 'batch_armed_all' });
+  assert.equal(afterReopen.state, 'armed');
+  assert.deepEqual(afterReopen.ready, []);
+  assert.equal(afterReopen.pendingCount, 2);
+  assert.deepEqual([...afterReopen.pendingSessionIds].sort(), [reawakened, peer].sort());
+  assert.equal(afterReopen.memberRunIds[reawakened], 'run_new');
+  assert.equal(afterReopen.members.find(m => m.sessionId === reawakened).runId, 'run_new');
+
+  // The batch must not dispatch while the reopened teammate is pending again.
+  const stillWaiting = evaluateBatchWakeup({
+    dataDir,
+    batchId: 'batch_armed_all',
+    memberStatuses: {
+      [reawakened]: { sessionId: reawakened, status: 'running', runId: 'run_new' },
+      [peer]: { sessionId: peer, status: 'completed', runId: 'run_peer' }
+    }
+  });
+  assert.equal(stillWaiting.shouldDispatch, false);
+  assert.equal(stillWaiting.reason, 'condition-not-met');
+  assert.equal(stillWaiting.pendingCount, 1);
+
+  // 2. Batches that already left the armed state are never rewritten.
+  for (const [batchId, expectedState] of [
+    ['batch_sent', 'sent'],
+    ['batch_acked', 'acked'],
+    ['batch_suppressed', 'suppressed'],
+    ['batch_dispatching', 'dispatching']
+  ]) {
+    createOrUpdateBatch({
+      dataDir,
+      batchId,
+      members: [{ sessionId: reawakened, runId: 'run_old' }],
+      until: 'all',
+      ownerConversationId: 'conv-owner',
+      ownerVerified: true,
+      notifyOnComplete: true
+    });
+    const statePath = join(tmp.dir, 'data', 'external-wakeup', 'batches', `${batchId}.json`);
+    const record = JSON.parse(readFileSync(statePath, 'utf8'));
+    record.state = expectedState;
+    record.ready = [{ sessionId: reawakened, runId: 'run_old', status: 'completed' }];
+    writeFileSync(statePath, JSON.stringify(record), 'utf8');
+
+    const result = reopenArmedBatchMember({ dataDir, sessionId: reawakened, runId: 'run_new' });
+    assert.equal(result.reopenedBatchIds.includes(batchId), false, `${batchId} must be ignored`);
+    const untouched = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(untouched.state, expectedState);
+    assert.deepEqual(untouched.ready.map(entry => entry.sessionId), [reawakened]);
+  }
+
+  // 3. A question batch is a one-shot escalation and is never reopened.
+  createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_question',
+    members: [{ sessionId: reawakened, runId: 'run_old' }],
+    until: 'any',
+    ownerConversationId: 'conv-owner',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  const questionPath = join(tmp.dir, 'data', 'external-wakeup', 'batches', 'batch_question.json');
+  const questionRecord = JSON.parse(readFileSync(questionPath, 'utf8'));
+  questionRecord.kind = 'question';
+  writeFileSync(questionPath, JSON.stringify(questionRecord), 'utf8');
+  const questionResult = reopenArmedBatchMember({ dataDir, sessionId: reawakened });
+  assert.equal(questionResult.reopenedBatchIds.includes('batch_question'), false);
+  assert.equal(JSON.parse(readFileSync(questionPath, 'utf8')).state, 'armed');
+
+  // 4. Unknown or unsafe sessions are clean no-ops.
+  assert.deepEqual(reopenArmedBatchMember({ dataDir, sessionId: '' }).reopenedBatchIds, []);
+  assert.deepEqual(reopenArmedBatchMember({ dataDir, sessionId: '../nope' }).reopenedBatchIds, []);
+  assert.deepEqual(reopenArmedBatchMember({ dataDir, sessionId: 'ext_absent' }).reopenedBatchIds, []);
 });

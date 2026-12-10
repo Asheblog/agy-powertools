@@ -9,8 +9,13 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createExternalAgentService } from '../lib/external-agent.mjs';
-import { claimTeamTask, updateTeamMemberStatus } from '../lib/external-team.mjs';
-import { createOrUpdateBatch, readBatch } from '../lib/external-wakeup.mjs';
+import { claimTeamTask, registerTeamMember, updateTeamMemberStatus } from '../lib/external-team.mjs';
+import {
+  createOrUpdateBatch,
+  evaluateBatchWakeup,
+  readBatch,
+  recordBatchMemberResult
+} from '../lib/external-wakeup.mjs';
 import { appendMcpErrorLog, createExternalAgentMcpServer, MCP_ERROR_LOG_MAX_BYTES, TOOLS } from '../scripts/external-agent-mcp.mjs';
 
 function makeDataDir(prefix = 'agy-team-mcp-') {
@@ -568,4 +573,121 @@ test('a member name defaults from the role slug when teamId is set but memberNam
   assert.match(seen[0], /as member Interface-Builder/);
   const team = service.getTeamStatus({ teamId: created.payload.teamId });
   assert.deepEqual(team.team.members.map(member => member.name), ['Interface-Builder']);
+});
+
+test('the MCP server registers auto-woken workers in backgroundJobs and reopens armed batches', { timeout: 120_000 }, async t => {
+  const dataDir = makeDataDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const ws = join(dataDir, 'ws');
+  mkdirSync(ws, { recursive: true });
+
+  const created = createExternalAgentService({ dataDir, providerStore: makeProviderStore() })
+    .createTeam({
+      title: 'Auto wake batch',
+      cwd: ws,
+      conversationId: 'conv-autowake',
+      tasks: [{ id: 't-work', title: 'Work' }]
+    });
+  const teamId = created.teamId;
+
+  // One stopped teammate whose persisted session the service can cold-resume.
+  const wakeTurns = [];
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async callOpts => {
+      wakeTurns.push(callOpts.messages.filter(message => message.role === 'assistant').length);
+      return { ok: true, text: 'Handled the mailbox message.', toolCalls: [] };
+    }
+  });
+  const worker = await service.runWorker({
+    prompt: 'Own t-work.',
+    role: 'Backend Engineer',
+    cwd: ws,
+    permission: 'workspace-write',
+    teamId,
+    memberName: 'backend-eng'
+  });
+  assert.equal(worker.ok, true, worker.error);
+  assert.equal(wakeTurns.length, 1);
+
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env: {} });
+  assert.equal(mcp.backgroundJobs.size, 0, 'the MCP server tracks no job before an auto-wake');
+
+  // Arm a parent `until: "all"` batch that already recorded this teammate as ready.
+  createOrUpdateBatch({
+    dataDir,
+    batchId: 'batch_parent',
+    members: [{ sessionId: worker.sessionId, runId: worker.runId }, { sessionId: 'ext_sibling', runId: 'run_sibling' }],
+    until: 'all',
+    ownerConversationId: 'conv-autowake',
+    ownerVerified: true,
+    notifyOnComplete: true
+  });
+  recordBatchMemberResult({
+    dataDir, batchId: 'batch_parent', member: { sessionId: worker.sessionId }, status: 'completed', runId: worker.runId
+  });
+  const armedBefore = readBatch({ dataDir, batchId: 'batch_parent' });
+  assert.equal(armedBefore.state, 'armed');
+  assert.deepEqual(armedBefore.ready.map(entry => entry.sessionId), [worker.sessionId]);
+
+  // A teammate message cold-resumes the stopped worker through the service.
+  const sent = service.sendTeamMessage({
+    teamId,
+    from: 'verifier',
+    to: 'backend-eng',
+    taskId: 't-work',
+    body: 'The e2e check failed on your module. Re-claim t-work and fix it.'
+  });
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(sent.recipientWoken, true, sent.recipientWakeReason);
+  assert.equal(sent.recipientSessionId, worker.sessionId);
+
+  // The MCP handler put the auto-woken worker back into the armed batch pending set.
+  const reopenedBatch = readBatch({ dataDir, batchId: 'batch_parent' });
+  assert.equal(reopenedBatch.state, 'armed');
+  assert.deepEqual(reopenedBatch.ready, []);
+  assert.equal(reopenedBatch.pendingCount, 2);
+  assert.deepEqual([...reopenedBatch.pendingSessionIds].sort(), ['ext_sibling', worker.sessionId].sort());
+  assert.equal(reopenedBatch.memberRunIds[worker.sessionId], sent.recipientRunId);
+
+  // So the parent's `until: "all"` wake cannot fire while the teammate works.
+  const premature = evaluateBatchWakeup({
+    dataDir,
+    batchId: 'batch_parent',
+    memberStatuses: {
+      [worker.sessionId]: { sessionId: worker.sessionId, status: 'running', runId: sent.recipientRunId },
+      ext_sibling: { sessionId: 'ext_sibling', status: 'completed', runId: 'run_sibling' }
+    }
+  });
+  assert.equal(premature.shouldDispatch, false);
+  assert.equal(premature.reason, 'condition-not-met');
+
+  // The auto-woken worker is a real background job with a clean AbortController.
+  const job = mcp.backgroundJobs.get(worker.sessionId);
+  assert.ok(job, 'the auto-woken worker must be registered in backgroundJobs');
+  assert.equal(job.autoWoken, true);
+  assert.equal(job.teamId, teamId);
+  assert.equal(job.memberName, 'backend-eng');
+  assert.equal(job.role, 'Backend Engineer');
+  assert.equal(job.runId, sent.recipientRunId);
+  assert.ok(job.controller instanceof AbortController);
+  assert.equal(job.controller.signal.aborted, false);
+
+  await job.promise;
+  assert.equal(job.done, true);
+  assert.equal(job.result?.ok, true, job.result?.error);
+  assert.equal(wakeTurns.length, 2, 'the auto-woken worker really executed a turn');
+  // The terminal result was recorded back onto the armed batch, which then left
+  // `armed` exactly once instead of firing while the teammate was still working.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const recorded = readBatch({ dataDir, batchId: 'batch_parent' });
+  assert.notEqual(recorded.state, 'armed', 'the batch fires after the auto-woken worker finishes');
+  assert.equal(
+    recorded.ready.find(entry => entry.sessionId === worker.sessionId)?.status,
+    'completed'
+  );
+
+  // Shutdown aborts any auto-woken job that is still running.
+  await mcp.shutdown({ abortActive: true, graceMs: 0, settleTimeoutMs: 100 });
 });

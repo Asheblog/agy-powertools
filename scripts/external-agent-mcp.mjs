@@ -38,6 +38,8 @@ import {
   probeWakeupCapability,
   readBatch,
   readExternalNativeWakeupSetting,
+  recordBatchMemberResult,
+  reopenArmedBatchMember,
   resolveVerifiedWakeOwner,
   supersedeAutoSingleBatches,
   suppressBatchesForShutdown
@@ -820,7 +822,12 @@ export function createExternalAgentMcpServer({
   writeMessage: writeMessageFn,
   maxFinishedJobs = MAX_FINISHED_BACKGROUND_JOBS
 } = {}) {
-  const service = injectedService || createExternalAgentService({ dataDir });
+  const service = injectedService || createExternalAgentService({ dataDir, onAutoWokenWorker: handleAutoWokenWorker });
+  // A service created elsewhere (or a test double) can still hand background
+  // tracking of auto-woken teammates to this server.
+  if (typeof service?.setAutoWakeHandler === 'function') {
+    try { service.setAutoWakeHandler(handleAutoWokenWorker); } catch {}
+  }
   const backgroundJobs = new Map();
   const inFlightRequests = new Map();
   const ownedBatchIds = new Set();
@@ -957,6 +964,46 @@ export function createExternalAgentMcpServer({
     };
   }
 
+  /**
+   * Evaluates every armed batch this worker belongs to and dispatches the
+   * coalesced wakeup when the batch condition is finally met.
+   */
+  async function evaluateAndDispatchWake(job) {
+    if (shuttingDown) return;
+    const armedBatches = listArmedBatchesForSession({
+      dataDir,
+      sessionId: job.sessionId,
+      runId: job.runId
+    });
+    if (!armedBatches.length) return;
+    for (const batch of armedBatches) {
+      if (shuttingDown) return;
+      const memberStatuses = {};
+      for (const m of Array.isArray(batch.members) ? batch.members : []) {
+        const st = collectMemberStatusForWake(m);
+        if (st) memberStatuses[st.sessionId] = st;
+      }
+      const evalRes = evaluateBatchWakeup({
+        dataDir,
+        batchId: batch.batchId,
+        memberStatuses,
+        now
+      });
+      if (!evalRes.shouldDispatch || shuttingDown) continue;
+      await dispatchWakeViaSidecarOrLocal({
+        dataDir,
+        runtimeDir,
+        batchId: evalRes.batchId,
+        generation: evalRes.generation,
+        wakeToken: evalRes.wakeToken,
+        env,
+        fetchFn,
+        execFileFn,
+        now
+      });
+    }
+  }
+
   function scheduleWakeEvaluation(job) {
     if (shuttingDown) return;
     if (!job.yielded && !job.batchId && ownedBatchIds.size === 0) return;
@@ -964,42 +1011,125 @@ export function createExternalAgentMcpServer({
       // Allow any active in-process waiter on job.promise to mark the batch acked first.
       await Promise.resolve();
       await Promise.resolve();
-      if (shuttingDown) return;
-      const armedBatches = listArmedBatchesForSession({
-        dataDir,
-        sessionId: job.sessionId,
-        runId: job.runId
-      });
-      if (!armedBatches.length) return;
-      for (const batch of armedBatches) {
-        if (shuttingDown) return;
-        const memberStatuses = {};
-        for (const m of Array.isArray(batch.members) ? batch.members : []) {
-          const st = collectMemberStatusForWake(m);
-          if (st) memberStatuses[st.sessionId] = st;
-        }
-        const evalRes = evaluateBatchWakeup({
-          dataDir,
-          batchId: batch.batchId,
-          memberStatuses,
-          now
-        });
-        if (!evalRes.shouldDispatch || shuttingDown) continue;
-        await dispatchWakeViaSidecarOrLocal({
-          dataDir,
-          runtimeDir,
-          batchId: evalRes.batchId,
-          generation: evalRes.generation,
-          wakeToken: evalRes.wakeToken,
-          env,
-          fetchFn,
-          execFileFn,
-          now
-        });
-      }
+      await evaluateAndDispatchWake(job);
     })().catch(() => {});
     inFlightWakes.add(task);
     task.finally(() => inFlightWakes.delete(task));
+  }
+
+  /**
+   * Tracks a worker that the service cold-resumed for a team mailbox message.
+   *
+   * The auto-woken teammate is a real background worker: it must join the
+   * `backgroundJobs` registry so `shutdown({ abortActive: true })` stops it, and it
+   * must rejoin any armed `until: "all"` parent batch so that batch keeps waiting
+   * instead of firing a premature coalesced wake.
+   */
+  function handleAutoWokenWorker({ sessionId, runId, role, teamId, memberName, parentConversationId, promise } = {}) {
+    const sid = normalizeSafeSessionId(sessionId);
+    if (!sid) return null;
+    const cleanRunId = normalizeSafeSessionId(runId);
+    const job = {
+      sessionId: sid,
+      runId: cleanRunId || allocateRunId(),
+      serviceRunId: cleanRunId,
+      parentConversationId: normalizeConversationId(parentConversationId || ''),
+      ownerVerified: false,
+      verifiedOwnerId: '',
+      ownerSource: '',
+      batchId: '',
+      autoSingleBatch: false,
+      notifyOnComplete: true,
+      activeWaiters: 0,
+      startedAt: now(),
+      finishedAt: null,
+      role: typeof role === 'string' && role.trim() ? role.trim().slice(0, 80) : 'External Worker',
+      target: '',
+      autoWoken: true,
+      teamId: typeof teamId === 'string' ? teamId.trim() : '',
+      memberName: typeof memberName === 'string' ? memberName.trim() : '',
+      done: false,
+      yielded: false,
+      result: null,
+      error: null,
+      progressListeners: new Set(),
+      controller: new AbortController(),
+      promise: null
+    };
+
+    backgroundJobs.delete(sid);
+    backgroundJobs.set(sid, job);
+
+    // Put the session back into the pending set of every armed parent batch
+    // BEFORE the worker runs, so an `until: "all"` wake cannot fire while this
+    // teammate is still working.
+    try {
+      reopenArmedBatchMember({ dataDir, sessionId: sid, runId: job.runId, now });
+    } catch {}
+
+    const recordTerminalOutcome = status => {
+      const cleanStatus = typeof status === 'string' && status ? status : 'completed';
+      try {
+        const armed = listArmedBatchesForSession({ dataDir, sessionId: sid, runId: job.runId });
+        for (const batch of armed) {
+          recordBatchMemberResult({
+            dataDir,
+            batchId: batch.batchId,
+            member: { sessionId: sid, runId: job.runId },
+            status: cleanStatus,
+            runId: job.runId,
+            role: job.role,
+            now
+          });
+        }
+      } catch {}
+    };
+
+    const settled = Promise.resolve(promise).then(
+      res => {
+        if (res?.runId) {
+          job.serviceRunId = res.runId;
+          if (!job.yielded) job.runId = res.runId;
+        }
+        job.done = true;
+        job.finishedAt = now();
+        job.result = attachRunId(res, job.runId) || {
+          ok: false,
+          sessionId: sid,
+          status: 'failed',
+          error: 'Auto-woken worker produced no result'
+        };
+        if (res && typeof res === 'object') {
+          recordTerminalOutcome(job.result.status || (job.result.ok === true ? 'completed' : 'failed'));
+        }
+        pruneBackgroundJobs();
+        return job.result;
+      },
+      err => {
+        const errPayload = {
+          ok: false,
+          sessionId: sid,
+          runId: job.runId,
+          status: 'failed',
+          code: err?.code || 'worker-exception',
+          error: err?.message || String(err)
+        };
+        job.done = true;
+        job.finishedAt = now();
+        job.error = err;
+        job.result = errPayload;
+        recordTerminalOutcome('failed');
+        pruneBackgroundJobs();
+        return errPayload;
+      }
+    );
+
+    job.promise = settled;
+    settled
+      .then(() => evaluateAndDispatchWake(job))
+      .catch(() => {});
+
+    return job;
   }
 
   async function resolveWakePlan({
@@ -1932,6 +2062,9 @@ export function createExternalAgentMcpServer({
       ...(args.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: args.idleTimeoutMs }),
       ...(typeof args.teamId === 'string' && args.teamId.trim() ? { teamId: args.teamId.trim() } : {}),
       ...(typeof args.memberName === 'string' && args.memberName.trim() ? { memberName: args.memberName.trim() } : {}),
+      // Forwarded per call too, so a service created outside this server (or a test
+      // double) still routes auto-woken teammates back through this registry.
+      onAutoWokenWorker: handleAutoWokenWorker,
       onProgress: forwardProgress,
       // ask_parent only makes sense when the owning conversation is reachable: a
       // blocked question wakes that verified owner, which answers through
@@ -2370,6 +2503,9 @@ export function createExternalAgentMcpServer({
 
     if (abortActive && typeof service.abortWorker === 'function') {
       for (const job of remaining) {
+        // Auto-woken workers carry their own controller: abort it directly so the
+        // resume stops even if the service has no live controller for it yet.
+        try { job.controller?.abort?.(new Error('Server shutting down')); } catch {}
         try { service.abortWorker({ sessionId: job.sessionId }); } catch {}
       }
       await settleWithin(Promise.allSettled(remaining.map(j => j.promise)), settleTimeoutMs);
