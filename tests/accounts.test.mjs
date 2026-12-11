@@ -9749,6 +9749,7 @@ test('Live mid-flight steering: running direct-API workers accept composer input
     sendExternalWorkerMessage: async (id, prompt) => { sendCalls.push({ id, prompt }); return { ok: true, started: true, sessionId: id }; },
     steerExternalWorker: async (sessionId, message, replyTo) => {
       steerCalls.push({ sessionId, message, replyTo });
+      if (steerCalls.length === 2) return { ok: false, code: 'question-not-pending' };
       return { ok: true, sessionId, queued: true, messageId: 'msg_7', resolvedQuestionId: replyTo || '', pendingSteeringCount: 2, message };
     },
     abortExternalWorker: async () => ({ ok: true })
@@ -9786,7 +9787,7 @@ test('Live mid-flight steering: running direct-API workers accept composer input
   assert.equal(ui.find(tree, 'agy-ext-subagent-input').props.value, '', 'successful steering clears the draft');
   const notice = ui.find(tree, 'agy-ext-subagent-steer-notice');
   assert.ok(notice, 'steering confirmation must be non-blocking feedback');
-  assert.equal(ui.collectText(notice).trim(), '已排入下一步执行');
+  assert.equal(ui.collectText(notice).trim(), '回复已发送');
   assert.equal(ui.find(tree, 'agy-ext-subagent-error'), null, 'successful steering must not surface an error');
 
   // 3. Typing again clears the previous confirmation
@@ -9794,7 +9795,7 @@ test('Live mid-flight steering: running direct-API workers accept composer input
   tree = render();
   assert.equal(ui.find(tree, 'agy-ext-subagent-steer-notice'), null);
 
-  // 4. A rejected steering attempt restores the draft and surfaces the backend error
+  // 4. A rejected steering attempt restores the draft and shows a localized error.
   ui.setOptions({ language: 'en' });
   tree = render();
   assert.equal(ui.find(tree, 'agy-ext-subagent-input').props.disabled, false, 'English UI keeps live input enabled');
@@ -9802,6 +9803,8 @@ test('Live mid-flight steering: running direct-API workers accept composer input
   await new Promise(r => setImmediate(r));
   tree = render();
   assert.equal(steerCalls.length, 2);
+  assert.equal(ui.find(tree, 'agy-ext-subagent-input').props.value, 'second note');
+  assert.equal(ui.collectText(ui.find(tree, 'agy-ext-subagent-error')).trim(), 'Failed to send message');
 });
 
 test('Live steering stays disabled for running non-API workers (codex/claude/companion)', () => {

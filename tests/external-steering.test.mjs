@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,10 +13,12 @@ import {
   armAndDispatchQuestionWake,
   batchesDir,
   createOrUpdateBatch,
-  listArmedBatchesForSession
+  listArmedBatchesForSession,
+  steeringClaimPrompt
 } from '../lib/external-wakeup.mjs';
 import {
   commsFilePath,
+  commsLockPath,
   consumePendingSteeringMessages,
   createWorkerQuestion,
   deleteWorkerComms,
@@ -400,6 +403,36 @@ test('steering queued for a previous run is not injected into a resumed run', t 
   assert.deepEqual(consumePendingSteeringMessages({ dataDir, sessionId, runId: 'run_new' }).messages.map(message => message.body), ['Current guidance']);
 });
 
+test('the queue recovers a dead writer, expires stale replies and keeps only the current run questions', async t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const sessionId = 'ext_recover';
+  const runId = 'run_first';
+  const lockPath = commsLockPath(dataDir, sessionId);
+  mkdirSync(join(dataDir, 'external-workers', 'comms'), { recursive: true });
+  const lockOwner = spawnSync(process.execPath, ['-e', `require('node:fs').writeFileSync(process.argv[1], process.pid + '.11111111-1111-1111-1111-111111111111')`, lockPath], {
+    timeout: 5000, windowsHide: true, encoding: 'utf8'
+  });
+  assert.equal(lockOwner.status, 0, lockOwner.stderr);
+  const first = createWorkerQuestion({ dataDir, sessionId, runId, question: 'Proceed?', now: 1000, expiresAt: 1100 });
+  assert.equal(first.ok, true, first.error);
+  assert.equal(getWorkerCommsState({ dataDir, sessionId, runId, now: 1100 }).pendingQuestion, null);
+  assert.equal(enqueueSteeringMessage({ dataDir, sessionId, runId, replyTo: first.question.id, body: 'Yes', now: 1100 }).code, 'question-not-pending');
+
+  writeFileSync(lockPath, `${process.pid}.22222222-2222-2222-2222-222222222222`);
+  const timeout = await waitForQuestionAnswer({ dataDir, sessionId, questionId: first.question.id, waitMs: 0 });
+  assert.equal(timeout.status, 'timed_out');
+  assert.ok(existsSync(lockPath), 'a live writer keeps its lock');
+  rmSync(lockPath);
+
+  assert.equal(enqueueSteeringMessage({ dataDir, sessionId, runId, body: 'Try again later', now: 1100 }).ok, true);
+  resolveAbandonedQuestions({ dataDir, sessionId, runId, status: 'failed' });
+  assert.equal(getWorkerCommsState({ dataDir, sessionId, runId }).pendingSteeringCount, 0);
+  const resumed = createWorkerQuestion({ dataDir, sessionId, runId: 'run_resume', question: 'Try again?' });
+  assert.notEqual(resumed.question.id, first.question.id);
+  assert.deepEqual(getWorkerCommsState({ dataDir, sessionId }).questions.map(q => q.id), [resumed.question.id]);
+});
+
 test('Direct-API workers launched without a question wake can still receive UI guidance', async t => {
   const tmp = makeTempDir();
   t.after(tmp.clean);
@@ -429,6 +462,38 @@ test('Direct-API workers launched without a question wake can still receive UI g
   assert.equal(queued.ok, true);
   assert.equal(nextTurn.tools.some(tool => tool.name === 'ask_parent'), false);
   assert.ok(nextTurn.messages.some(message => message.role === 'user' && message.content === '[User Guidance]\nOnly inspect the top level.'));
+});
+
+test('steering queued while the model writes its final answer still gets a model step', async t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const cwd = join(dataDir, 'workspace');
+  mkdirSync(cwd);
+  enableSettings(dataDir);
+  const { promise: started, resolve: start } = Promise.withResolvers();
+  const { promise: response, resolve: finishResponse } = Promise.withResolvers();
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async ({ messages }) => {
+      if (!messages.some(message => message.role === 'assistant')) {
+        start();
+        await response;
+        return { ok: true, text: 'First answer.' };
+      }
+      assert.ok(messages.some(message => message.content === '[User Guidance]\nTry another approach.'));
+      return { ok: true, text: 'Revised answer.' };
+    }
+  });
+  const sessionId = service.allocateSessionId();
+  const worker = service.runWorker({ cwd, prompt: 'Work', initialSessionId: sessionId });
+  try {
+    await started;
+    assert.equal(service.steerWorker({ sessionId, sender: 'user', message: 'Try another approach.' }).ok, true);
+  } finally {
+    finishResponse();
+  }
+  assert.equal((await worker).text, 'Revised answer.');
 });
 
 test('only a current reply answers a question, and the normal guidance drain cannot consume it', async t => {
@@ -820,7 +885,7 @@ test('ask_parent wakes the verified Sidecar POST /external-worker/wake, external
   assert.equal(wakeCall.args[4], 'conv-parent-side', 'the wake must target the verified owner only');
   const envelope = wakeCall.args[5];
   assert.match(envelope, /^\[agy-powertools external-worker question\]/);
-  assert.match(envelope, /<SYSTEM_MESSAGE>/);
+  assert.doesNotMatch(envelope, /<\/?SYSTEM_MESSAGE>/);
   const metadata = JSON.parse(envelope.split('\n').find(line => line.startsWith('{')));
   assert.equal(metadata.v, 1);
   assert.equal(metadata.event, 'external_worker_question');
@@ -846,12 +911,17 @@ test('ask_parent wakes the verified Sidecar POST /external-worker/wake, external
 
   const blockedWorker = service.getWorkerStatus({ sessionId }).worker;
   assert.equal(blockedWorker.pendingQuestion.id, metadata.questionId);
+  const list = await callTool(mcp, 'external_list_workers');
+  assert.equal(list.payload.activeWorkers.find(worker => worker.sessionId === sessionId)?.pendingQuestion, undefined);
+  const asCompletion = await callTool(mcp, 'external_wait_workers', { batchId: questionBatchId });
+  assert.equal(asCompletion.payload.code, 'question-batch');
 
   // 4. external_steer_worker answers with replyTo and resumes the blocked worker.
-  recordOwnerClaim({ dataDir, conversationId: 'conv-parent-side', toolName: 'external_steer_worker', sessionId });
+  const reply = 'No, keep the legacy table for one more release.';
+  recordOwnerClaim({ dataDir, conversationId: 'conv-parent-side', toolName: 'external_steer_worker', sessionId, prompt: steeringClaimPrompt(reply, metadata.questionId) });
   const steerPayload = await callTool(mcp, 'external_steer_worker', {
     sessionId,
-    message: 'No, keep the legacy table for one more release.',
+    message: reply,
     replyTo: metadata.questionId
   });
   assert.equal(steerPayload.isError, false);
@@ -889,7 +959,7 @@ test('ask_parent wakes the verified Sidecar POST /external-worker/wake, external
   assert.equal(readBatch({ dataDir, batchId: completionBatchId }).state, 'acked');
 });
 
-test('armAndDispatchQuestionWake refuses unverified owners and falls back only to a verified active batch', async t => {
+test('question wakes require the verified launcher, deduplicate by question and skip stale delivery', async t => {
   const tmp = makeTempDir('agy-steer-owner-');
   t.after(tmp.clean);
   const dataDir = join(tmp.dir, 'data');
@@ -935,7 +1005,7 @@ test('armAndDispatchQuestionWake refuses unverified owners and falls back only t
   });
   assert.equal(stillUnverified.reason, 'owner-unverified');
 
-  // A verified active batch that references the session supplies the real owner.
+  // Waiting on a worker does not grant the waiter access to its questions.
   createOrUpdateBatch({
     dataDir,
     batchId: 'batch_verified1',
@@ -946,12 +1016,14 @@ test('armAndDispatchQuestionWake refuses unverified owners and falls back only t
   });
   assert.equal(listArmedBatchesForSession({ dataDir, sessionId: 'ext_owner1' }).length >= 1, true);
 
-  const dispatched = await armAndDispatchQuestionWake({
+  const created = createWorkerQuestion({ dataDir, sessionId: 'ext_owner1', runId: 'run_1', question: 'Proceed?' });
+  assert.equal(created.ok, true);
+  const wakeArgs = {
     dataDir,
     sessionId: 'ext_owner1',
     runId: 'run_1',
     role: 'Worker',
-    questionId: 'q_3',
+    questionId: created.question.id,
     question: 'Proceed?',
     options: ['yes'],
     env: {
@@ -960,15 +1032,59 @@ test('armAndDispatchQuestionWake refuses unverified owners and falls back only t
     },
     fetchFn: async () => { throw new Error('no sidecar here'); },
     execFileFn: async () => ({ stdout: 'ok', stderr: '' })
-  },);
+  };
+  assert.equal((await armAndDispatchQuestionWake(wakeArgs)).reason, 'owner-unverified');
+  const verifiedArgs = { ...wakeArgs, ownerVerified: true, ownerConversationId: 'conv-launcher' };
+  const dispatched = await armAndDispatchQuestionWake(verifiedArgs);
   assert.equal(dispatched.ok, true, dispatched.error);
   assert.equal(dispatched.wakeDispatched, true);
-  assert.equal(dispatched.ownerConversationId, 'conv-trusted');
+  assert.equal(dispatched.ownerConversationId, 'conv-launcher');
   assert.equal(dispatched.via, 'local-agentapi');
   const questionBatch = readBatch({ dataDir, batchId: dispatched.batchId });
   assert.equal(questionBatch.kind, 'question');
-  assert.equal(questionBatch.question.questionId, 'q_3');
+  assert.equal(questionBatch.question.questionId, created.question.id);
   assert.equal(questionBatch.ownerVerified, true);
+  assert.equal((await armAndDispatchQuestionWake(verifiedArgs)).reason, 'question-wake-already-created');
+  enqueueSteeringMessage({ dataDir, sessionId: wakeArgs.sessionId, runId: wakeArgs.runId, body: 'Yes' });
+  assert.equal((await armAndDispatchQuestionWake(verifiedArgs)).reason, 'question-no-longer-pending');
+});
+
+test('a verified synchronous MCP call yields to ask_parent before the wait expires', async t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const cwd = join(dataDir, 'workspace');
+  mkdirSync(cwd);
+  enableSettings(dataDir);
+  let firstTurn = true;
+  const service = createExternalAgentService({
+    dataDir,
+    providerStore: makeProviderStore(),
+    completeAgentTurnFn: async () => {
+      if (firstTurn) {
+        firstTurn = false;
+        return { ok: true, toolCalls: [{ id: 'ask_sync', name: 'ask_parent', arguments: { question: 'Proceed?', waitMs: 5000 } }] };
+      }
+      return { ok: true, text: 'Completed.' };
+    }
+  });
+  const env = { ANTIGRAVITY_CONVERSATION_ID: 'conv-owner', ANTIGRAVITY_AGENTAPI_EXE: '/mock/bin/antigravity', ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41999' };
+  const wakes = [];
+  const mcp = createExternalAgentMcpServer({ service, dataDir, env, execFileFn: async (...args) => { wakes.push(args); } });
+  const launched = (await callTool(mcp, 'external_worker_run', { prompt: 'Work', cwd, waitMs: 8000 })).payload;
+  assert.equal(launched.stillRunning, true);
+  assert.equal(launched.pendingQuestion?.question, 'Proceed?');
+  assert.deepEqual(wakes, []);
+  const other = createExternalAgentMcpServer({ service, dataDir, env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-other' } });
+  const sessionId = launched.sessionId;
+  const readFromOther = (await callTool(other, 'external_worker_run', { sessionId, waitOnly: true, waitMs: 0 })).payload;
+  assert.equal(readFromOther.pendingQuestion, undefined);
+  const batch = (await callTool(mcp, 'external_wait_workers', { members: [{ sessionId }], waitMs: 8000 })).payload;
+  assert.equal(batch.pending?.[0]?.pendingQuestion?.id, launched.pendingQuestion.id);
+  assert.equal(service.steerWorker({ sessionId, expectedRunId: 'run_old', message: 'Stale send' }).code, 'worker-not-running');
+  const reply = (await callTool(mcp, 'external_steer_worker', { sessionId, message: 'Yes', replyTo: launched.pendingQuestion.id })).payload;
+  assert.equal(reply.ok, true, reply.error);
+  const completed = (await callTool(mcp, 'external_worker_run', { sessionId, waitOnly: true, waitMs: 5000 })).payload;
+  assert.equal(completed.text, 'Completed.');
 });
 
 // ------------------------------------------------------------- MCP validation
@@ -1019,6 +1135,12 @@ test('MCP publishes 7 tools and external_steer_worker validates input, disabled 
     sessionId: 'ext_missing1', message: 'x'.repeat(MAX_STEER_MESSAGE_CHARS + 1)
   });
   assert.equal(tooLong.payload.code, 'invalid-message');
+  for (const replyTo of [null, false, [], ' ', '../question']) {
+    const invalidReply = await callTool(mcp, 'external_steer_worker', { sessionId: 'ext_missing1', message: 'Go', replyTo });
+    assert.equal(invalidReply.payload.code, 'invalid-question-id');
+  }
+  const extra = await callTool(mcp, 'external_steer_worker', { sessionId: 'ext_missing1', message: 'Go', sender: 'user' });
+  assert.equal(extra.payload.code, 'invalid-arguments');
 
   const unknown = await callTool(mcp, 'external_steer_worker', { sessionId: 'ext_missing1', message: 'Go' });
   assert.equal(unknown.payload.code, 'session-not-found');

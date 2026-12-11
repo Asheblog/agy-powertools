@@ -19334,7 +19334,7 @@ test('external.workers.steer Host RPC forwards sessionId/message/replyTo as the 
           if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-steer' };
           if (method === 'Runtime.evaluate') {
             const expression = String(params.expression || '');
-            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.41.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            if (expression.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.41.0', isHub: true, sshKind: 'ssh', sshHost: 'test-host', title: 'Antigravity' } } };
             const m = expression.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
             if (m) replies.set(Number(m[1]), JSON.parse(m[2]));
           }
@@ -19495,12 +19495,13 @@ test('native-ui env exposes steerExternalWorker bridging external.workers.steer 
 
   const startIdx = hostCalls.length;
   timeouts.length = 0;
-  const steered = await env.steerExternalWorker('sub_1', 'steer now', 'q_9');
+  const steered = await env.steerExternalWorker('sub_1', 'steer now', 'q_9', 'run_current');
   const calls = hostCalls.slice(startIdx);
   assert.deepEqual(calls.map(c => c.method), ['external.workers.steer']);
   assert.equal(calls[0].sessionId, 'sub_1');
   assert.equal(calls[0].message, 'steer now');
   assert.equal(calls[0].replyTo, 'q_9');
+  assert.equal(calls[0].expectedRunId, 'run_current');
   assert.deepEqual(timeouts.slice(0, 1), [10000]);
   assert.equal(steered.ok, true);
 

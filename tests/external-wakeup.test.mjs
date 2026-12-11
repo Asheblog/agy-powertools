@@ -22,23 +22,27 @@ import {
   readBatch,
   recordOwnerClaim,
   resolveVerifiedWakeOwner,
-  sendAgentApiWakeMessage
+  sendAgentApiWakeMessage,
+  steeringClaimPrompt
 } from '../lib/external-wakeup.mjs';
 import { createExternalAgentMcpServer } from '../scripts/external-agent-mcp.mjs';
 
 const HOOK_SCRIPT = fileURLToPath(new URL('../scripts/external-worker-hook.mjs', import.meta.url));
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
 
-test('steer hook claims are bound to the worker session and supplied call ID', t => {
+test('steer hook claims are bound to the session, message, reply ID and supplied call ID', t => {
   const { dir: dataDir, clean } = makeTempDir();
   t.after(clean);
   const toolName = 'external_steer_worker';
-  const args = { sessionId: 'ext_worker1' };
+  const args = { sessionId: 'ext_worker1', message: 'Proceed', replyTo: 'q_1' };
+  const claim = { sessionId: args.sessionId, prompt: steeringClaimPrompt(args.message, args.replyTo) };
   const hook = runHookProcess({ conversationId: 'conv-owner', toolCall: { name: toolName, id: 'call-1', args } }, dataDir);
   assert.equal(hook.status, 0, hook.stderr);
-  assert.equal(consumeOwnerClaim({ dataDir, toolName, toolCallId: 'call-1', sessionId: 'ext_other' }).verified, false);
-  assert.equal(consumeOwnerClaim({ dataDir, toolName, toolCallId: 'call-2', ...args }).verified, false);
-  assert.equal(consumeOwnerClaim({ dataDir, toolName, toolCallId: 'call-1', ...args }).conversationId, 'conv-owner');
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, ...claim, toolCallId: 'call-1', sessionId: 'ext_other' }).verified, false);
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, ...claim, toolCallId: 'call-2' }).verified, false);
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, ...claim, prompt: steeringClaimPrompt('Different message', args.replyTo) }).verified, false);
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, ...claim, prompt: steeringClaimPrompt(args.message, 'q_2') }).verified, false);
+  assert.equal(consumeOwnerClaim({ dataDir, toolName, ...claim, toolCallId: 'call-1' }).conversationId, 'conv-owner');
 
   // The canonicalizer must accept the bare and namespaced steer names only.
   assert.equal(canonicalToolName('external_steer_worker'), 'external_steer_worker');
@@ -46,17 +50,19 @@ test('steer hook claims are bound to the worker session and supplied call ID', t
   assert.equal(canonicalToolName('external_steer_worker_backup'), '');
 });
 
-test('question envelope keeps valid JSON and its closing delimiter within budget', () => {
+test('question envelope keeps worker text and redacted options in bounded JSON', () => {
   const envelope = buildQuestionWakeupEnvelope({
     batchId: 'b'.repeat(128), sessionId: 's'.repeat(128), runId: 'r'.repeat(128),
     questionId: 'q'.repeat(64), role: '<worker>', question: '<context> '.repeat(120),
     options: ['<first>'.repeat(20), '<second>'.repeat(20), '<third>'.repeat(20)]
   });
   assert.ok(envelope.length <= 1200);
-  assert.ok(envelope.endsWith('</SYSTEM_MESSAGE>'));
+  assert.doesNotMatch(envelope, /<\/?SYSTEM_MESSAGE>/);
   const metadata = envelope.split('\n')[2];
   assert.doesNotMatch(metadata, /[<>]/);
   assert.match(JSON.parse(metadata).question, /^<context>/);
+  const sensitive = buildQuestionWakeupEnvelope({ question: 'password=private', options: ['Bearer my-private-token'] });
+  assert.doesNotMatch(sensitive, /password=private|my-private-token/);
 });
 
 test('question wake honors settings and cannot inherit an owner from a different run', async t => {

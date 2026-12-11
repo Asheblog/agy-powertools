@@ -34,9 +34,11 @@ import {
   readExternalNativeWakeupSetting,
   resolveVerifiedWakeOwner,
   supersedeAutoSingleBatches,
+  steeringClaimPrompt,
   suppressBatchesForShutdown
 } from '../lib/external-wakeup.mjs';
-import { MAX_STEER_MESSAGE_CHARS } from '../lib/external-steering.mjs';
+import { MAX_STEER_MESSAGE_CHARS, normalizeCommsQuestionId, normalizeCommsSessionId } from '../lib/external-steering.mjs';
+import { redactSensitiveText } from '../lib/sensitive-text.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(__dirname, '..');
@@ -380,14 +382,20 @@ export const TOOLS = [
       properties: {
         sessionId: {
           type: 'string',
+          minLength: 4,
+          maxLength: 128,
           description: 'Session ID of the running Direct-API worker, as returned by external_worker_run or an external_worker_question wakeup.'
         },
         message: {
           type: 'string',
+          minLength: 1,
+          maxLength: MAX_STEER_MESSAGE_CHARS,
           description: `Guidance for the running worker (max ${MAX_STEER_MESSAGE_CHARS} characters). Be concrete and self-contained; the worker does not see this conversation.`
         },
         replyTo: {
           type: 'string',
+          minLength: 1,
+          maxLength: 64,
           description: 'Optional questionId from an external_worker_question wakeup. When present, this message becomes the answer to that question and resumes the worker immediately.'
         }
       },
@@ -490,6 +498,24 @@ function buildStillRunningPayload(sessionId, worker = null, job = null, wakeInfo
     } : {}),
     message: formatYieldMessage(wakeInfo)
   };
+}
+
+function withPendingQuestion(payload, worker, verifiedOwnerId) {
+  const question = worker?.pendingQuestion;
+  if (!question || !verifiedOwnerId || worker.parentConversationId !== verifiedOwnerId) return payload;
+  return {
+    ...payload,
+    pendingQuestion: {
+      ...question,
+      question: redactSensitiveText(question.question),
+      options: Array.isArray(question.options) ? question.options.map(redactSensitiveText) : []
+    },
+    message: 'This worker needs your input. Reply with external_steer_worker using the sessionId and the pending question ID as replyTo.'
+  };
+}
+
+function canReadQuestion(owner) {
+  return owner?.verified && (owner.source === 'env-conversation-id' || owner.matchesCallId === true);
 }
 
 function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
@@ -605,6 +631,7 @@ async function raceJobWithWait(job, { waitMs, signal, onProgress }) {
 
   let timer = null;
   let onAbort = null;
+  let onQuestion = null;
   try {
     return await new Promise(resolvePromise => {
       let finished = false;
@@ -635,6 +662,10 @@ async function raceJobWithWait(job, { waitMs, signal, onProgress }) {
 
       onAbort = () => done({ settled: false, reason: 'cancelled' });
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      onQuestion = evt => {
+        if (evt?.phase === 'waiting_parent') done({ settled: false, reason: 'waiting-parent' });
+      };
+      job.progressListeners.add(onQuestion);
 
       timer = setTimeout(() => done({ settled: false, reason: 'wait-elapsed' }), waitMs);
     });
@@ -644,6 +675,7 @@ async function raceJobWithWait(job, { waitMs, signal, onProgress }) {
     if (typeof onProgress === 'function') {
       job.progressListeners.delete(onProgress);
     }
+    if (onQuestion) job.progressListeners.delete(onQuestion);
   }
 }
 
@@ -924,12 +956,14 @@ export function createExternalAgentMcpServer({
     };
   }
 
-  async function waitOnBackgroundJob(job, { waitMs, signal, onProgress, waitOnly = false, notifyOnComplete, batchId = '' }) {
+  async function waitOnBackgroundJob(job, { waitMs, signal, onProgress, waitOnly = false, notifyOnComplete, batchId = '', verifiedOwnerId = '' }) {
+    const mayReturnQuestion = waitMs > 0 && !signal?.aborted && Boolean(verifiedOwnerId && verifiedOwnerId === job.questionOwnerId);
+    if (mayReturnQuestion) job.questionWaiters += 1;
     job.activeWaiters += 1;
     let settledResult = null;
     let didSettle = false;
     try {
-      if (waitMs === 0) {
+      if (waitMs === 0 || readLiveWorker(job.sessionId)?.pendingQuestion) {
         // Let an already-settled worker record its result without waiting on a timer.
         await Promise.resolve();
       } else {
@@ -945,6 +979,7 @@ export function createExternalAgentMcpServer({
       }
     } finally {
       job.activeWaiters = Math.max(0, job.activeWaiters - 1);
+      if (mayReturnQuestion) job.questionWaiters -= 1;
     }
 
     if (didSettle) {
@@ -969,7 +1004,6 @@ export function createExternalAgentMcpServer({
       job.serviceRunId = liveWorker.runId;
       job.runId = liveWorker.runId;
     }
-
     const effectiveNotify = notifyOnComplete !== undefined
       ? (notifyOnComplete !== false)
       : (job.notifyOnComplete !== false);
@@ -1014,7 +1048,9 @@ export function createExternalAgentMcpServer({
       }
     }
 
-    return buildStillRunningPayload(job.sessionId, liveWorker, job, wakeInfo);
+    if (job.done && wakeInfo.wakeArmed) scheduleWakeEvaluation(job);
+    const current = readLiveWorker(job.sessionId) || liveWorker;
+    return withPendingQuestion(buildStillRunningPayload(job.sessionId, current, job, wakeInfo), current, verifiedOwnerId);
   }
 
   async function waitOnExternalDiskWorker(sessionId, initialWorker, { waitMs, signal, onProgress, wakeOwner = null, notifyOnComplete = true, batchId = '' }) {
@@ -1023,7 +1059,7 @@ export function createExternalAgentMcpServer({
     let latestWorker = initialWorker;
     let lastEmitKey = `${latestWorker?.updatedAt || 0}:${latestWorker?.phase || ''}:${latestWorker?.step || 0}`;
 
-    while (Date.now() < deadline && !signal?.aborted) {
+    while (Date.now() < deadline && !signal?.aborted && !latestWorker?.pendingQuestion) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       const reason = await sleepWithAbort(Math.min(pollIntervalMs, remaining), signal);
@@ -1090,10 +1126,11 @@ export function createExternalAgentMcpServer({
           wakeMode: 'schedule_fallback',
           wakeFallbackReason: 'cross_process_worker'
         };
-    return buildStillRunningPayload(sessionId, finalWorker, null, wakeInfo);
+    return withPendingQuestion(buildStillRunningPayload(sessionId, finalWorker, null, wakeInfo), finalWorker,
+      canReadQuestion(wakeOwner) ? wakeOwner.conversationId : '');
   }
 
-  function snapshotBatchMembers(members, until = 'all') {
+  function snapshotBatchMembers(members, until = 'all', verifiedOwnerId = '') {
     const results = [];
     const pending = [];
     const missing = [];
@@ -1110,7 +1147,7 @@ export function createExternalAgentMcpServer({
             job.serviceRunId = live.runId;
             job.runId = live.runId;
           }
-          pending.push(buildStillRunningPayload(sid, live, job, null));
+          pending.push(withPendingQuestion(buildStillRunningPayload(sid, live, job, null), live, verifiedOwnerId));
         }
         continue;
       }
@@ -1129,7 +1166,7 @@ export function createExternalAgentMcpServer({
 
       const currentStatus = live?.status || disk?.status || 'completed';
       if (currentStatus === 'running') {
-        pending.push(buildStillRunningPayload(sid, live || disk, null, null));
+        pending.push(withPendingQuestion(buildStillRunningPayload(sid, live || disk, null, null), live || disk, verifiedOwnerId));
       } else {
         results.push(normalizeDiskSessionResult(sid, disk, live));
       }
@@ -1152,7 +1189,7 @@ export function createExternalAgentMcpServer({
     };
   }
 
-  async function waitForBatchCondition(members, { until, waitMs, signal }) {
+  async function waitForBatchCondition(members, { until, waitMs, signal, verifiedOwnerId = '' }) {
     const deadline = now() + waitMs;
     const trackedJobs = [];
     let hasDiskPending = false;
@@ -1174,8 +1211,8 @@ export function createExternalAgentMcpServer({
     let onAbort = null;
     try {
       while (!signal?.aborted) {
-        const snap = snapshotBatchMembers(members, until);
-        if (snap.conditionMet) return snap;
+        const snap = snapshotBatchMembers(members, until, verifiedOwnerId);
+        if (snap.conditionMet || snap.pending.some(worker => worker.pendingQuestion)) return snap;
         const remaining = deadline - now();
         if (remaining <= 0) return snap;
 
@@ -1189,15 +1226,22 @@ export function createExternalAgentMcpServer({
 
         await new Promise(resolvePromise => {
           let finished = false;
+          const onQuestion = evt => {
+            if (evt?.phase === 'waiting_parent') finish();
+          };
           const finish = () => {
             if (finished) return;
             finished = true;
             if (timer) { clearTimeout(timer); timer = null; }
             if (signal && onAbort) { signal.removeEventListener('abort', onAbort); onAbort = null; }
+            for (const job of activeInMem) job.progressListeners.delete(onQuestion);
             resolvePromise();
           };
           onAbort = finish;
           if (signal) signal.addEventListener('abort', onAbort, { once: true });
+          for (const job of activeInMem) {
+            if (verifiedOwnerId && verifiedOwnerId === job.questionOwnerId) job.progressListeners.add(onQuestion);
+          }
           timer = setTimeout(finish, waitSlice);
           if (until === 'any' || hasDiskPending) {
             for (const j of activeInMem) j.promise.then(finish, finish);
@@ -1206,7 +1250,7 @@ export function createExternalAgentMcpServer({
           }
         });
       }
-      return snapshotBatchMembers(members, until);
+      return snapshotBatchMembers(members, until, verifiedOwnerId);
     } finally {
       if (timer) clearTimeout(timer);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
@@ -1216,7 +1260,7 @@ export function createExternalAgentMcpServer({
     }
   }
 
-  async function handleExternalWaitWorkers(args, { signal }) {
+  async function handleExternalWaitWorkers(args, { signal, meta }) {
     const cleanBatchId = normalizeBatchId(args.batchId || '');
     if (args.batchId !== undefined && args.batchId !== null && String(args.batchId).trim() && !cleanBatchId) {
       return {
@@ -1227,6 +1271,9 @@ export function createExternalAgentMcpServer({
     }
 
     const existingBatch = cleanBatchId ? readBatch({ dataDir, batchId: cleanBatchId }) : null;
+    if (existingBatch?.kind === 'question' || cleanBatchId.startsWith('batch_q_')) {
+      return { ok: false, code: 'question-batch', error: 'This batch ID belongs to a worker question.' };
+    }
     const rawMembers = Array.isArray(args.members) ? args.members : [];
     const bySession = new Map();
 
@@ -1289,6 +1336,7 @@ export function createExternalAgentMcpServer({
     const directOwner = resolveVerifiedWakeOwner({
       dataDir,
       toolName: 'external_wait_workers',
+      toolCallId: meta?.toolCallId ?? meta?.tool_call_id,
       batchId: cleanBatchId,
       sessionId: effectiveMembers.length === 1 ? effectiveMembers[0].sessionId : '',
       memberSessionIds: effectiveMembers.map(m => m.sessionId),
@@ -1321,9 +1369,10 @@ export function createExternalAgentMcpServer({
       }
     }
 
-    let snap = snapshotBatchMembers(effectiveMembers, until);
+    const verifiedOwnerId = canReadQuestion(directOwner) ? directOwner.conversationId : '';
+    let snap = snapshotBatchMembers(effectiveMembers, until, verifiedOwnerId);
     if (!snap.conditionMet && waitMs > 0) {
-      snap = await waitForBatchCondition(effectiveMembers, { until, waitMs, signal });
+      snap = await waitForBatchCondition(effectiveMembers, { until, waitMs, signal, verifiedOwnerId });
     }
 
     const finalBatchId = cleanBatchId || allocateBatchId();
@@ -1407,7 +1456,9 @@ export function createExternalAgentMcpServer({
       wakeArmed: wakeInfo.wakeArmed,
       wakeMode: wakeInfo.wakeMode,
       wakeFallbackReason: wakeInfo.wakeFallbackReason,
-      message: pendingMessage
+      message: snap.pending.some(worker => worker.pendingQuestion)
+        ? 'A worker needs your input. Reply with external_steer_worker using its sessionId and the pending question ID as replyTo.'
+        : pendingMessage
     };
   }
 
@@ -1501,8 +1552,11 @@ export function createExternalAgentMcpServer({
     if (typeof service.steerWorker !== 'function') {
       return { ok: false, code: 'steer-unsupported', error: 'This external agent service does not support live steering' };
     }
-    const sessionId = normalizeSafeSessionId(args.sessionId);
-    if (!sessionId) {
+    if (Object.keys(args).some(key => !['sessionId', 'message', 'replyTo'].includes(key))) {
+      return { ok: false, code: 'invalid-arguments', error: 'Unknown steering argument' };
+    }
+    const sessionId = normalizeCommsSessionId(args.sessionId);
+    if (sessionId.length < 4) {
       return {
         ok: false,
         code: 'invalid-session-id',
@@ -1520,10 +1574,13 @@ export function createExternalAgentMcpServer({
         error: `message must be at most ${MAX_STEER_MESSAGE_CHARS} characters`
       };
     }
-    const replyTo = typeof args.replyTo === 'string' ? args.replyTo.trim() : '';
+    const replyTo = normalizeCommsQuestionId(args.replyTo);
+    if (args.replyTo !== undefined && !replyTo) {
+      return { ok: false, code: 'invalid-question-id', error: 'Invalid replyTo question ID' };
+    }
     const owner = resolveVerifiedWakeOwner({
       dataDir, toolName: 'external_steer_worker', toolCallId: meta?.toolCallId ?? meta?.tool_call_id,
-      sessionId, env, now
+      sessionId, prompt: steeringClaimPrompt(message, replyTo), env, now
     });
     if (!owner.verified) {
       return { ok: false, code: 'worker-owner-unverified', error: 'This conversation could not be verified. Use live steering in the Powertools UI.' };
@@ -1542,6 +1599,9 @@ export function createExternalAgentMcpServer({
     const waitMs = normalizeWaitMs(args.waitMs, args.async === true);
     const cleanSessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
     const requestedBatchId = normalizeBatchId(args.batchId || '');
+    if (requestedBatchId && (requestedBatchId.startsWith('batch_q_') || readBatch({ dataDir, batchId: requestedBatchId })?.kind === 'question')) {
+      return { ok: false, code: 'question-batch', error: 'This batch ID belongs to a worker question.' };
+    }
     const hasNotifyArg = args.notifyOnComplete !== undefined;
     const notifyOnComplete = args.notifyOnComplete !== false;
 
@@ -1557,6 +1617,7 @@ export function createExternalAgentMcpServer({
       const waitOwner = resolveVerifiedWakeOwner({
         dataDir,
         toolName: 'external_worker_run',
+        toolCallId: meta?.toolCallId ?? meta?.tool_call_id,
         sessionId: cleanSessionId,
         batchId: requestedBatchId,
         explicitId: args.parentConversationId || args.conversationId || '',
@@ -1578,7 +1639,8 @@ export function createExternalAgentMcpServer({
           onProgress,
           waitOnly: true,
           notifyOnComplete: hasNotifyArg ? notifyOnComplete : undefined,
-          batchId: requestedBatchId
+          batchId: requestedBatchId,
+          verifiedOwnerId: canReadQuestion(waitOwner) ? waitOwner.conversationId : ''
         });
       }
 
@@ -1628,7 +1690,8 @@ export function createExternalAgentMcpServer({
               wakeMode: 'schedule_fallback',
               wakeFallbackReason: 'cross_process_worker'
             };
-        return buildStillRunningPayload(cleanSessionId, worker || diskDetail, null, wakeInfo);
+        return withPendingQuestion(buildStillRunningPayload(cleanSessionId, worker || diskDetail, null, wakeInfo), worker || diskDetail,
+          canReadQuestion(waitOwner) ? waitOwner.conversationId : '');
       }
 
       return await waitOnExternalDiskWorker(cleanSessionId, worker || diskDetail, {
@@ -1679,6 +1742,7 @@ export function createExternalAgentMcpServer({
     const wakeOwner = resolveVerifiedWakeOwner({
       dataDir,
       toolName: 'external_worker_run',
+      toolCallId: meta?.toolCallId ?? meta?.tool_call_id,
       prompt: args.prompt,
       cwd,
       role: jobRole,
@@ -1711,6 +1775,8 @@ export function createExternalAgentMcpServer({
       resolvedParentConversationId === wakeOwner.conversationId
     );
     const effectiveVerifiedOwnerId = effectiveOwnerVerified ? wakeOwner.conversationId : '';
+    const questionOwnerId = effectiveOwnerVerified && (canReadQuestion(wakeOwner) || wakeOwner.matchesPrompt === true)
+      && (!existingResumeParent || existingResumeParent === effectiveVerifiedOwnerId) ? effectiveVerifiedOwnerId : '';
 
     const job = {
       sessionId: jobSessionId,
@@ -1724,6 +1790,8 @@ export function createExternalAgentMcpServer({
       autoSingleBatch: !requestedBatchId,
       notifyOnComplete,
       activeWaiters: 0,
+      questionOwnerId,
+      questionWaiters: 0,
       startedAt: now(),
       finishedAt: null,
       role: jobRole,
@@ -1774,24 +1842,29 @@ export function createExternalAgentMcpServer({
       // blocked question wakes that verified owner, which answers through
       // external_steer_worker. Without a verified owner the worker keeps the plain
       // workspace tool list instead of waiting for a wake nobody can receive.
-      ...(effectiveOwnerVerified && readExternalNativeWakeupSetting(dataDir)
-        && (!existingResumeParent || existingResumeParent === effectiveVerifiedOwnerId) ? {
-        onParentQuestion: questionEvent => armAndDispatchQuestionWake({
-          dataDir,
-          runtimeDir,
-          sessionId: questionEvent.sessionId || jobSessionId,
-          runId: questionEvent.runId || job.runId,
-          role: questionEvent.role || jobRole,
-          questionId: questionEvent.questionId,
-          question: questionEvent.question,
-          options: questionEvent.options,
-          ownerConversationId: job.verifiedOwnerId || '',
-          ownerVerified: true,
-          env,
-          fetchFn,
-          execFileFn,
-          now
-        }).catch(() => {})
+      ...(questionOwnerId && readExternalNativeWakeupSetting(dataDir) ? {
+        onParentQuestion: questionEvent => {
+          if (job.questionWaiters > 0) return;
+          const wake = armAndDispatchQuestionWake({
+            dataDir,
+            runtimeDir,
+            sessionId: questionEvent.sessionId || jobSessionId,
+            runId: questionEvent.runId || job.runId,
+            role: questionEvent.role || jobRole,
+            questionId: questionEvent.questionId,
+            question: questionEvent.question,
+            options: questionEvent.options,
+            ownerConversationId: questionOwnerId,
+            ownerVerified: true,
+            env,
+            fetchFn,
+            execFileFn,
+            now
+          }).catch(() => {});
+          inFlightWakes.add(wake);
+          wake.finally(() => inFlightWakes.delete(wake));
+          return wake;
+        }
       } : {})
     };
 
@@ -1843,6 +1916,7 @@ export function createExternalAgentMcpServer({
       signal,
       onProgress,
       waitOnly: false,
+      verifiedOwnerId: questionOwnerId,
       notifyOnComplete,
       batchId: requestedBatchId
     });
@@ -1860,7 +1934,7 @@ export function createExternalAgentMcpServer({
       ...(filterConvId ? { conversationId: filterConvId } : {})
     });
     const activeWorkers = Array.isArray(rawList?.activeWorkers)
-      ? rawList.activeWorkers.map(worker => {
+      ? rawList.activeWorkers.map(({ pendingQuestion, ...worker }) => {
           const job = worker?.sessionId ? backgroundJobs.get(worker.sessionId) : null;
           const runId = worker?.runId || job?.runId || '';
           return {
@@ -1962,7 +2036,7 @@ export function createExternalAgentMcpServer({
           onProgress: (progressToken !== undefined && progressToken !== null) ? onProgress : null
         });
       } else if (name === 'external_wait_workers') {
-        payload = await handleExternalWaitWorkers(args, { signal });
+        payload = await handleExternalWaitWorkers(args, { signal, meta: params?._meta });
       } else if (name === 'external_stop_worker') {
         payload = await handleStopWorker(args, { signal, meta: params?._meta });
       } else if (name === 'external_steer_worker') {
