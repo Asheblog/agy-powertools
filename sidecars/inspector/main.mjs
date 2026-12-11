@@ -220,24 +220,27 @@ if (isDirectRun) {
   // armed completion batch pending forever, so the parent conversation would never be
   // woken again. This lightweight sweep reconciles dead hosts and fires the wake.
   let reconcilingBatches = false;
-  const deadWorkerReconcileTimer = setInterval(() => {
+  const deadWorkerReconcileTimer = remoteSsh ? null : setInterval(() => {
     if (shuttingDown || reconcilingBatches) return;
+    const current = settings.get();
+    if (current.enabled === false || current.externalSubagents !== true) return;
     reconcilingBatches = true;
     Promise.resolve()
       .then(() => reconcileDeadWorkerBatches({
         dataDir: paths.data,
-        env: process.env
+        env: process.env,
+        canContinue: () => !shuttingDown
       }))
       .catch(() => {})
       .finally(() => { reconcilingBatches = false; });
   }, 15_000);
   // Never keep the process alive just for the watchdog.
-  deadWorkerReconcileTimer.unref?.();
+  deadWorkerReconcileTimer?.unref?.();
   const stopWatchdog = () => {
     if (deadWorkerReconcileTimer) clearInterval(deadWorkerReconcileTimer);
   };
   const stopWithFlush = async opts => {
-    // Stop the watchdog first so it cannot touch batches while the Sidecar drains.
+    // Stop new watchdog work while the Sidecar drains.
     shuttingDown = true;
     stopWatchdog();
     try {

@@ -25,11 +25,7 @@ import {
   resolveVerifiedWakeOwner,
   sendAgentApiWakeMessage
 } from '../lib/external-wakeup.mjs';
-import {
-  appendMcpErrorLog,
-  createExternalAgentMcpServer,
-  MCP_ERROR_LOG_MAX_BYTES
-} from '../scripts/external-agent-mcp.mjs';
+import { createExternalAgentMcpServer } from '../scripts/external-agent-mcp.mjs';
 
 const HOOK_SCRIPT = fileURLToPath(new URL('../scripts/external-worker-hook.mjs', import.meta.url));
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -1102,7 +1098,7 @@ function readSessionFixture(dataDir, sessionId) {
   return JSON.parse(readFileSync(join(dataDir, 'external-workers', 'sessions', `${sessionId}.json`), 'utf8'));
 }
 
-test('reconcileDeadWorkerBatches reconciles a dead hostPid to stale and fires exactly one wakeup', async t => {
+test('reconcileDeadWorkerBatches records a dead host as stale and fires exactly one wakeup', async t => {
   const tmp = makeTempDir('agy-wakeup-dead-host-');
   t.after(() => tmp.clean());
   const dataDir = join(tmp.dir, 'data');
@@ -1170,19 +1166,13 @@ test('reconcileDeadWorkerBatches reconciles a dead hostPid to stale and fires ex
   });
 
   assert.equal(result.ok, true);
-  assert.deepEqual(result.reconciled, [], 'no reconcileFn was injected, so the sweep reconciles by itself');
   assert.deepEqual(result.recorded.map(entry => [entry.batchId, entry.sessionId, entry.status]), [
     ['batch_dead_host', sessionId, 'stale']
   ]);
   assert.deepEqual(result.dispatchedBatchIds, ['batch_dead_host']);
 
-  // The dead worker host was reconciled in both the live-status and session records.
-  const reconciledLive = readLiveStatusFixture(dataDir, sessionId);
-  assert.equal(reconciledLive.status, 'stale');
-  assert.match(reconciledLive.error, /host process exited/);
-  const reconciledSession = readSessionFixture(dataDir, sessionId);
-  assert.equal(reconciledSession.status, 'stale');
-  assert.equal(reconciledSession.turns[0].status, 'stale');
+  assert.equal(readLiveStatusFixture(dataDir, sessionId).status, 'running');
+  assert.equal(readSessionFixture(dataDir, sessionId).status, 'running');
 
   // Exactly one wakeup carrying a `stale` ready entry plus a recovery hint.
   assert.equal(wakes.length, 1);
@@ -1203,7 +1193,7 @@ test('reconcileDeadWorkerBatches reconciles a dead hostPid to stale and fires ex
   assert.equal(wakes.length, 1);
 });
 
-test('reconcileDeadWorkerBatches never kills a live host and honors an injected reconcileFn', async t => {
+test('reconcileDeadWorkerBatches skips live and unverifiable hosts', async t => {
   const tmp = makeTempDir('agy-wakeup-live-host-');
   t.after(() => tmp.clean());
   const dataDir = join(tmp.dir, 'data');
@@ -1213,7 +1203,7 @@ test('reconcileDeadWorkerBatches never kills a live host and honors an injected 
   writeLiveStatusFixture(dataDir, liveSessionId, {
     sessionId: liveSessionId,
     runId: 'run_live_host',
-    hostPid: 4242,
+    pid: process.pid,
     role: 'Busy Worker',
     cwd: tmp.dir,
     status: 'running',
@@ -1238,28 +1228,23 @@ test('reconcileDeadWorkerBatches never kills a live host and honors an injected 
   const execFileFn = async (_exe, args) => { wakes.push(args); return { stdout: '', stderr: '' }; };
 
   // Every pid reports alive -> nothing reconciled, nothing dispatched.
-  const aliveSweep = await reconcileDeadWorkerBatches({ dataDir, env, execFileFn, isPidAlive: () => true });
+  const aliveSweep = await reconcileDeadWorkerBatches({ dataDir, env, execFileFn });
   assert.deepEqual(aliveSweep.recorded, []);
   assert.deepEqual(aliveSweep.dispatchedBatchIds, []);
   assert.equal(wakes.length, 0);
   assert.equal(readLiveStatusFixture(dataDir, liveSessionId).status, 'running');
 
-  // An injected reconcileFn supplies the verdict without touching the pid table.
-  const reconcileFnSweep = await reconcileDeadWorkerBatches({
-    dataDir,
-    env,
-    execFileFn,
-    isPidAlive: () => true,
-    reconcileFn: async () => ({
-      ok: true,
-      reconciled: [{ sessionId: liveSessionId, runId: 'run_live_host', status: 'stale', role: 'Busy Worker' }]
-    })
+  const unknown = await reconcileDeadWorkerBatches({
+    dataDir, env, execFileFn, isPidAlive: () => { throw new Error('process table unavailable'); }
   });
-  assert.equal(reconcileFnSweep.reconciled.length, 1);
-  assert.deepEqual(reconcileFnSweep.dispatchedBatchIds, ['batch_live_host']);
-  assert.equal(wakes.length, 1);
-  const metadata = JSON.parse(wakes[0][5].split('\n').find(line => line.startsWith('{')));
-  assert.equal(metadata.ready[0].status, 'stale');
+  assert.deepEqual(unknown.recorded, []);
+
+  const liveRecord = readLiveStatusFixture(dataDir, liveSessionId);
+  writeLiveStatusFixture(dataDir, liveSessionId, { ...liveRecord, status: 'completed' });
+  const healthyCompletion = await reconcileDeadWorkerBatches({ dataDir, env, execFileFn });
+  assert.deepEqual(healthyCompletion.dispatchedBatchIds, []);
+  assert.equal(readBatch({ dataDir, batchId: 'batch_live_host' }).state, 'armed');
+  writeLiveStatusFixture(dataDir, liveSessionId, liveRecord);
 
   // Entries without a usable host pid are never reconciled.
   const pidlessSessionId = 'ext_pidless_host';
@@ -1284,12 +1269,11 @@ test('reconcileDeadWorkerBatches never kills a live host and honors an injected 
     ownerVerified: true,
     notifyOnComplete: true
   });
-  const pidlessSweep = await reconcileDeadWorkerBatches({ dataDir, env, execFileFn, isPidAlive: () => false });
+  const pidlessSweep = await reconcileDeadWorkerBatches({ dataDir, env, execFileFn, isPidAlive: pid => pid === process.pid });
   assert.deepEqual(pidlessSweep.dispatchedBatchIds, []);
   assert.equal(readLiveStatusFixture(dataDir, pidlessSessionId).status, 'running');
 
-  // Without a wake transport the worker is still reconciled, but the batch stays armed so
-  // a later sweep with a transport can deliver it instead of stranding the parent.
+  // Persist the member outcome while the wake transport is unavailable.
   const transportlessId = 'ext_no_transport';
   writeLiveStatusFixture(dataDir, transportlessId, {
     sessionId: transportlessId, runId: 'run_no_transport', hostPid: 777_001,
@@ -1308,7 +1292,7 @@ test('reconcileDeadWorkerBatches never kills a live host and honors an injected 
     dataDir, env: {}, execFileFn, isPidAlive: pid => pid !== 777_001
   });
   assert.deepEqual(transportlessSweep.dispatchedBatchIds, []);
-  assert.equal(readLiveStatusFixture(dataDir, transportlessId).status, 'stale');
+  assert.equal(readLiveStatusFixture(dataDir, transportlessId).status, 'running');
   const strandedBatch = readBatch({ dataDir, batchId: 'batch_no_transport' });
   assert.equal(strandedBatch.state, 'armed');
   assert.deepEqual(strandedBatch.ready.map(entry => [entry.sessionId, entry.status]), [[transportlessId, 'stale']]);
@@ -1361,6 +1345,54 @@ test('reconcileDeadWorkerBatches does not treat a newer run as the pinned batch 
   assert.equal(readBatch({ dataDir, batchId: 'batch_old_run' }).state, 'armed');
 });
 
+test('watchdog skips a replacement run and retries only a wake that could not start', async t => {
+  const { dir: dataDir, clean } = makeTempDir();
+  t.after(clean);
+  const sessionId = 'ext_replace';
+  const first = { sessionId, runId: 'run_first', pid: 123, status: 'running' };
+  const second = { ...first, runId: 'run_second', pid: process.pid };
+  writeLiveStatusFixture(dataDir, sessionId, first);
+  const batchId = 'batch_replace';
+  createOrUpdateBatch({
+    dataDir, batchId, members: [{ sessionId, runId: first.runId }],
+    ownerConversationId: 'conv-replace', ownerVerified: true
+  });
+  const replacement = await reconcileDeadWorkerBatches({
+    dataDir, isPidAlive: () => {
+      writeLiveStatusFixture(dataDir, sessionId, second);
+      writeSessionFixture(dataDir, sessionId, second);
+      return false;
+    }
+  });
+  assert.deepEqual(replacement.recorded, []);
+  assert.deepEqual(readSessionFixture(dataDir, sessionId), second);
+  assert.deepEqual(readLiveStatusFixture(dataDir, sessionId), second);
+
+  writeLiveStatusFixture(dataDir, sessionId, first);
+  const env = { ANTIGRAVITY_AGENTAPI_EXE: 'agentapi', ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41500' };
+  const missed = await reconcileDeadWorkerBatches({
+    dataDir, env, isPidAlive: () => false,
+    execFileFn: async () => { throw Object.assign(new Error('launch failed'), { code: 'ENOENT', syscall: 'spawn agentapi' }); }
+  });
+  assert.deepEqual(missed.dispatchedBatchIds, []);
+  assert.equal(readBatch({ dataDir, batchId }).agentApiRetryable, true);
+
+  let sends = 0;
+  let release;
+  const sending = new Promise(resolve => { release = resolve; });
+  let started;
+  const startedSending = new Promise(resolve => { started = resolve; });
+  const opts = { dataDir, env, execFileFn: async () => { sends++; started(); await sending; } };
+  const sweep = reconcileDeadWorkerBatches(opts);
+  await startedSending;
+  assert.deepEqual((await reconcileDeadWorkerBatches({ ...opts, canContinue: () => false })).dispatchedBatchIds, []);
+  assert.deepEqual((await reconcileDeadWorkerBatches(opts)).dispatchedBatchIds, []);
+  release();
+  assert.deepEqual((await sweep).dispatchedBatchIds, [batchId]);
+  assert.equal(sends, 1);
+  assert.equal(readBatch({ dataDir, batchId }).state, 'sent');
+});
+
 test('batch member results, dispatch claims, and stale wakeup titles stay explicit', t => {
   const tmp = makeTempDir('agy-wakeup-record-');
   t.after(() => tmp.clean());
@@ -1397,7 +1429,7 @@ test('batch member results, dispatch claims, and stale wakeup titles stay explic
   const claim = claimBatchForDispatch({
     dataDir,
     batchId: 'batch_record',
-    memberStatuses: { ext_record_1: { sessionId: 'ext_record_1', status: 'stale' } }
+    memberStatuses: {}
   });
   assert.equal(claim.ok, true, claim.reason);
   assert.equal(claim.batchId, 'batch_record');
@@ -1425,79 +1457,17 @@ test('batch member results, dispatch claims, and stale wakeup titles stay explic
   );
 });
 
-test('appendMcpErrorLog journals host faults under external-workers, redacts, and stays capped', t => {
-  const tmp = makeTempDir('agy-mcp-error-log-');
-  t.after(() => tmp.clean());
-  const dataDir = join(tmp.dir, 'data');
-  const logPath = join(dataDir, 'external-workers', 'mcp-error.log');
-
-  assert.equal(appendMcpErrorLog(dataDir, 'unhandledRejection', new Error('boom in a background handler')), true);
-  const first = readFileSync(logPath, 'utf8');
-  assert.match(first, /unhandledRejection/);
-  assert.match(first, /boom in a background handler/);
-
-  // Errors carrying a code keep it, which is what makes EPIPE readable later.
-  const epipe = new Error('write EPIPE');
-  epipe.code = 'EPIPE';
-  appendMcpErrorLog(dataDir, 'stdout', epipe);
-  assert.match(readFileSync(logPath, 'utf8'), /\[EPIPE\] write EPIPE/);
-
-  // Credentials never reach the journal.
-  const credential = ['fake', 'journal', 'credential'].join('-');
-  appendMcpErrorLog(dataDir, 'uncaughtException', new Error(`request failed apiKey=${credential}`));
-  const redacted = readFileSync(logPath, 'utf8');
-  assert.ok(redacted.includes('apiKey=[REDACTED]'), redacted.slice(-300));
-  assert.equal(redacted.includes(credential), false);
-
-  // Non-Error values never break the journal.
-  assert.equal(appendMcpErrorLog(dataDir, 'uncaughtException', 'plain string reason'), true);
-  assert.match(readFileSync(logPath, 'utf8'), /plain string reason/);
-  assert.equal(appendMcpErrorLog('', 'stdout', new Error('no data dir')), false);
-
-  // Flooding the journal keeps the newest tail instead of growing without bound, and
-  // rotation stays on a line boundary so multi-byte text is never split.
-  for (let i = 0; i < 120; i++) {
-    appendMcpErrorLog(dataDir, 'uncaughtException', new Error(`flood-${i}-${'界'.repeat(2000)}`));
-    assert.ok(readFileSync(logPath).length <= MCP_ERROR_LOG_MAX_BYTES, 'journal must stay capped in bytes');
-  }
-  const capped = readFileSync(logPath, 'utf8');
-  assert.ok(Buffer.byteLength(capped) <= MCP_ERROR_LOG_MAX_BYTES, `journal must stay capped, got ${Buffer.byteLength(capped)}`);
-  assert.match(capped, /flood-119-/, 'the newest entry must survive the cap');
-  assert.doesNotMatch(capped, /boom in a background handler/, 'only the tail half is kept on overflow');
-  assert.equal(capped.includes('\uFFFD'), false, 'rotation must preserve valid UTF-8');
-});
-
-test('the MCP stdio host journals transport faults instead of dying with its workers', () => {
-  const src = readFileSync(new URL('../scripts/external-agent-mcp.mjs', import.meta.url), 'utf8');
-  assert.match(src, /process\.stdout\.on\('error', err => \{[\s\S]*?appendMcpErrorLog\(serverDataDir, 'stdout', err\);/);
-  assert.match(src, /process\.stderr\.on\('error', \(\) => \{\}\);/);
-  assert.match(src, /const onUnhandledRejection = reason => \{[\s\S]*?appendMcpErrorLog\(serverDataDir, 'unhandledRejection', reason\);/);
-  assert.match(src, /const onUncaughtException = err => \{[\s\S]*?appendMcpErrorLog\(serverDataDir, 'uncaughtException', err\);/);
-  // Transport codes are recoverable; the process must keep babysitting its workers.
-  assert.match(src, /if \(code === 'EPIPE' \|\| code === 'ERR_IPC_CHANNEL_CLOSED' \|\| code === 'ERR_STREAM_DESTROYED'\) return;/);
-  assert.match(src, /if \(code === 'ECONNRESET' \|\| code === 'ERR_STREAM_WRITE_AFTER_END'\) return;/);
-  assert.match(src, /process\.on\('unhandledRejection', onUnhandledRejection\);/);
-  assert.match(src, /process\.on\('uncaughtException', onUncaughtException\);/);
-  // A fatal fault must not run the graceful shutdown: that suppresses the completion
-  // batches the Sidecar still needs to recover and deliver.
-  const uncaughtHandler = src.slice(src.indexOf('const onUncaughtException = err => {'));
-  const uncaughtBody = uncaughtHandler.slice(0, uncaughtHandler.indexOf('\n  };'));
-  assert.match(uncaughtBody, /process\.exit\(1\);/);
-  assert.doesNotMatch(uncaughtBody, /finishStdioShutdown\(/);
-  assert.doesNotMatch(uncaughtBody, /suppressBatchesForShutdown\(/);
-  // Clean exit removes both listeners so a later fault is not swallowed silently.
-  assert.match(src, /process\.removeListener\('unhandledRejection', onUnhandledRejection\);[\s\S]*?process\.removeListener\('uncaughtException', onUncaughtException\);[\s\S]*?process\.exit\(0\);/);
-});
-
 test('the Sidecar watchdog wires a non-blocking 15s dead-worker batch sweep that stops on shutdown', () => {
   const mainSrc = readFileSync(new URL('../sidecars/inspector/main.mjs', import.meta.url), 'utf8');
   assert.match(mainSrc, /import \{ handleSidecarExternalWake, isAgentApiWakeAvailable, reconcileDeadWorkerBatches \} from '\.\.\/\.\.\/lib\/external-wakeup\.mjs';/);
   assert.match(mainSrc, /let reconcilingBatches = false;/);
-  assert.match(mainSrc, /deadWorkerReconcileTimer = setInterval\(\(\) => \{[\s\S]*?\}, 15_000\);/);
+  assert.match(mainSrc, /deadWorkerReconcileTimer = remoteSsh \? null : setInterval\(\(\) => \{[\s\S]*?\}, 15_000\);/);
   assert.match(mainSrc, /if \(shuttingDown \|\| reconcilingBatches\) return;/);
+  assert.match(mainSrc, /current\.enabled === false \|\| current\.externalSubagents !== true/);
+  assert.match(mainSrc, /canContinue: \(\) => !shuttingDown/);
   assert.match(mainSrc, /reconcileDeadWorkerBatches\(\{[\s\S]*?dataDir: paths\.data/);
   // The watchdog must never hold the process open or crash the Sidecar.
-  assert.match(mainSrc, /deadWorkerReconcileTimer\.unref\?\.\(\);/);
+  assert.match(mainSrc, /deadWorkerReconcileTimer\?\.unref\?\.\(\);/);
   assert.match(mainSrc, /reconcilingBatches = true;[\s\S]*?\.catch\(\(\) => \{\}\)[\s\S]*?\.finally\(\(\) => \{ reconcilingBatches = false; \}\);/);
   assert.match(mainSrc, /if \(deadWorkerReconcileTimer\) clearInterval\(deadWorkerReconcileTimer\);/);
   // Shutdown stops the watchdog before draining so no batch is touched mid-flush.

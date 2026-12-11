@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createExternalAgentService } from '../lib/external-agent.mjs';
-import { createOrUpdateBatch, evaluateBatchWakeup, readBatch, recordOwnerClaim } from '../lib/external-wakeup.mjs';
+import { createOrUpdateBatch, evaluateBatchWakeup, readBatch, reconcileDeadWorkerBatches, recordOwnerClaim } from '../lib/external-wakeup.mjs';
 import { appendMcpErrorLog, createExternalAgentMcpServer, MCP_ERROR_LOG_MAX_BYTES } from '../scripts/external-agent-mcp.mjs';
 
 test('MCP stdio shutdown cancels an in-flight call and its worker without clobbering another process', { timeout: 10_000 }, async t => {
@@ -869,20 +869,22 @@ test('Issue #496: MCP external_worker_run waitOnly and external_list_workers rep
   assert.equal(listPayload.recentWorkers.some(w => w.sessionId === deadSid && w.status === 'stale'), true);
 });
 
-test('appendMcpErrorLog caps the journal by UTF-8 bytes without splitting multi-byte text', t => {
+test('appendMcpErrorLog keeps a bounded journal containing only known fault metadata', t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-error-log-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const logPath = join(dataDir, 'external-workers', 'mcp-error.log');
-  const credential = ['fake', 'mcp', 'credential'].join('-');
-  for (let i = 0; i < 40; i++) {
-    assert.equal(appendMcpErrorLog(dataDir, 'uncaughtException', `entry-${i} apiKey=${credential} ${'界'.repeat(3900)}`), true);
-    // Character count would pass here while the byte count is what actually bounds the file.
-    assert.ok(statSync(logPath).size <= MCP_ERROR_LOG_MAX_BYTES, `journal grew to ${statSync(logPath).size} bytes`);
-  }
+  mkdirSync(join(dataDir, 'external-workers'));
+  const old = '2000-01-01T00:00:00.000Z stdout [EPIPE]\n';
+  writeFileSync(logPath, '界'.repeat(200_000) + '\n' + old.repeat(5_000) + 'private legacy detail\n');
+  const credential = 'fixture-opaque-credential';
+  const error = Object.assign(new Error(credential), { code: credential });
+  const timestamp = Date.UTC(2030, 0, 1);
+  assert.equal(appendMcpErrorLog(dataDir, credential, error, { now: timestamp }), true);
+  assert.ok(statSync(logPath).size <= MCP_ERROR_LOG_MAX_BYTES);
   const log = readFileSync(logPath, 'utf8');
-  assert.ok(log.includes('entry-39 apiKey=[REDACTED]'), 'the newest entry survives with credentials redacted');
-  assert.equal(log.includes(credential), false, 'credentials must never reach the journal');
-  assert.equal(log.includes('\uFFFD'), false, 'rotation must preserve valid UTF-8');
+  assert.ok(log.startsWith(old));
+  assert.ok(log.endsWith('2030-01-01T00:00:00.000Z error\n'));
+  assert.doesNotMatch(log, /fixture-opaque-credential|private legacy detail|\uFFFD/);
 });
 
 test('MCP stdio host survives transport faults and keeps armed batches recoverable after a fatal fault', { timeout: 20_000 }, async t => {
@@ -923,13 +925,14 @@ test('MCP stdio host survives transport faults and keeps armed batches recoverab
   }));
 
   const entry = fileURLToPath(new URL('../scripts/external-agent-mcp.mjs', import.meta.url));
-  // The preload injects the two fault classes a dying host produces: a closed stdout
-  // pipe plus an unhandled rejection (recoverable) and a real handler crash (fatal).
+  // Inject a broken output stream and an unhandled application fault.
   const preload = 'data:text/javascript,' + encodeURIComponent(`
     process.on('message', kind => {
-      if (kind === 'fatal') throw new Error('fatal host fault');
+      if (kind === 'fatal') {
+        Promise.reject(new Error('fatal host fault'));
+        return;
+      }
       process.stdout.emit('error', Object.assign(new Error('closed stdout'), { code: 'EPIPE' }));
-      Promise.reject(new Error('background fault'));
       setImmediate(() => process.send('faults delivered'));
     });
   `);
@@ -984,9 +987,11 @@ test('MCP stdio host survives transport faults and keeps armed batches recoverab
   assert.equal(readBatch({ dataDir, batchId }).state, 'armed', 'the pending recovery batch must survive the crash');
 
   const log = readFileSync(join(dataDir, 'external-workers', 'mcp-error.log'), 'utf8');
-  assert.match(log, /stdout \[EPIPE\] closed stdout/);
-  assert.match(log, /unhandledRejection background fault/);
-  assert.match(log, /uncaughtException fatal host fault/);
+  assert.match(log, /stdout \[EPIPE\]/);
+  assert.match(log, /unhandledRejection/);
+  assert.doesNotMatch(log, /fatal host fault|closed stdout/);
+  const recovered = await reconcileDeadWorkerBatches({ dataDir, env: {} });
+  assert.deepEqual(recovered.recorded, [{ batchId, sessionId: worker.sessionId, status: 'stale' }]);
 });
 
 test('MCP waitOnly reports the dead second run without using the first run result', async t => {
