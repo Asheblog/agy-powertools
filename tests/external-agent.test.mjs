@@ -4139,6 +4139,43 @@ test('worker uses at most three provider requests for malformed tool calls with 
   assert.deepEqual(requests, Array(3).fill(requests[0]), 'A tool-call decode failure does not trigger the web search fallback');
 });
 
+test('a stream compatibility fallback is reused across malformed tool-call retries', async t => {
+  const bodies = [];
+  const { cwd, service } = makeDirectWorkerFixture(t, {
+    model: 'provider-model',
+    fetcher: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return Response.json(body.stream
+        ? { error: { message: 'streaming is unsupported' } }
+        : { error: { code: 'tool_use_failed', message: 'Malformed tool call' } },
+      { status: 400, headers: { 'retry-after': '0' } });
+    }
+  });
+  const result = await service.runWorker({ prompt: 'Inspect the workspace', cwd, enableProviderWebSearch: false });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Malformed tool call/);
+  assert.deepEqual(bodies.map(body => body.stream === true), [true, false, false, false]);
+});
+
+test('a native Gemini malformed-call finish is retried before any tools run', async t => {
+  let requests = 0;
+  const { cwd, service } = makeDirectWorkerFixture(t, {
+    protocol: 'gemini', model: 'gemini-2.5-flash',
+    fetcher: async () => {
+      requests++;
+      const finishReason = requests === 1 ? 'MALFORMED_FUNCTION_CALL' : 'STOP';
+      const payload = { candidates: [{ finishReason, content: { parts: requests === 1 ? [] : [{ text: 'Recovered' }] } }] };
+      return requests === 1
+        ? new Response(`data: ${JSON.stringify(payload)}\n\n`, { headers: { 'content-type': 'text/event-stream', 'retry-after': '0' } })
+        : Response.json(payload);
+    }
+  });
+  const result = await service.runWorker({ prompt: 'Inspect the workspace', cwd, enableProviderWebSearch: false });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(requests, 2);
+});
+
 test('one-off text asks do not opt into malformed worker tool-call retries', async t => {
   let requests = 0;
   const { service } = makeDirectWorkerFixture(t, {

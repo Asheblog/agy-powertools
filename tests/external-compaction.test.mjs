@@ -798,7 +798,7 @@ test('compaction summarizes with a lighter reasoning effort while the main turn 
   assert.equal(result.ok, true, result.error);
   assert.deepEqual([...new Set(mainEfforts)], ['high']);
   assert.ok(summaryEfforts.length > 0);
-  assert.deepEqual([...new Set(summaryEfforts)], ['low']);
+  assert.deepEqual([...new Set(summaryEfforts)], [null], 'unknown models use the provider default');
 
   // When no low effort is advertised, use the lightest one the provider does advertise.
   const strictEfforts = [];
@@ -836,6 +836,68 @@ test('Anthropic compaction keeps its small output budget when the worker uses ex
     assert.equal(body.thinking.type, 'disabled');
     assert.ok(body.max_tokens <= 1024);
   }
+});
+
+test('compaction shares the transient retry budget across output field fallback', async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(9000)),
+    ...group([call('recent-1', 'r1')], 'recent'), ...group([call('recent-2', 'r2')], 'recent2')];
+  const fields = [];
+  const f = fixture(t, { messages,
+    summarizeFn: async ({ chatOutputTokenField }) => {
+      fields.push(chatOutputTokenField);
+      if (fields.length === 3) {
+        return { ok: false, code: 'http-error', status: 400, providerParam: 'max_completion_tokens', error: 'Unsupported parameter' };
+      }
+      return { ok: false, code: 'http-error', status: 503, error: 'Summary unavailable', retryAfterMs: 0 };
+    },
+    fetcher: async () => Response.json(answer('openai'))
+  });
+  await f.run({ contextWindow: 4000, maxSteps: 1 });
+  assert.deepEqual(fields, ['max_completion_tokens', 'max_completion_tokens', 'max_completion_tokens', 'max_tokens']);
+  assert.equal(f.read().workingContext ?? null, null);
+});
+
+test('compaction does not repeat a failed uncapped request or retry authentication failure', async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(9000)),
+    ...group([call('recent-1', 'r1')], 'recent'), ...group([call('recent-2', 'r2')], 'recent2')];
+  for (const authenticationFailure of [false, true]) {
+    const caps = [];
+    const f = fixture(t, { messages,
+      summarizeFn: async ({ maxTokens }) => {
+        caps.push(maxTokens);
+        if (authenticationFailure) return { ok: false, status: 401, error: 'Unauthorized' };
+        if (maxTokens !== undefined) return { text: '', finishReason: 'length' };
+        return { ok: false, code: 'stream-incomplete', incompleteReason: 'length', error: 'No text' };
+      },
+      fetcher: async () => Response.json(answer('openai'))
+    });
+    await f.run({ contextWindow: 4000, maxSteps: 1 });
+    if (authenticationFailure) assert.equal(caps.length, 1);
+    else {
+      assert.equal(caps.length, 3);
+      assert.deepEqual(caps.slice(1), [4096, undefined]);
+    }
+    assert.equal(f.read().workingContext ?? null, null);
+  }
+});
+
+test('compaction honors the remaining deadline when a summarizer never resolves', { timeout: 5000 }, async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(9000)),
+    ...group([call('recent-1', 'r1')], 'recent'), ...group([call('recent-2', 'r2')], 'recent2')];
+  let signal;
+  const f = fixture(t, { messages,
+    summarizeFn: request => {
+      signal = request.signal;
+      return new Promise(() => {});
+    },
+    fetcher: () => assert.fail('The worker deadline should end compaction')
+  });
+  const keepAlive = setTimeout(() => {}, 4000);
+  t.after(() => clearTimeout(keepAlive));
+  const result = await f.run({ contextWindow: 4000, maxSteps: 1, timeoutMs: 750 });
+  assert.equal(signal?.aborted, true);
+  assert.equal(result.code, 'TIMEOUT');
+  assert.equal(f.read().workingContext ?? null, null);
 });
 
 test('compaction uses a separate first-byte and idle timeout so a stalled attempt can be retried', async t => {
