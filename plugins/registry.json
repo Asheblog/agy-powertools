@@ -95,6 +95,24 @@
       },
       "legacyCompatible": false,
       "recommendedNaming": "agy-powertools-mods-*"
+    },
+    {
+      "id": "agy-powertools-mods-agent-team",
+      "name": "agy-powertools-mods-agent-team",
+      "author": "Asheblog",
+      "repoUrl": "https://github.com/Asheblog/agy-powertools-mods-agent-team",
+      "releasesUrl": "https://github.com/Asheblog/agy-powertools-mods-agent-team/releases",
+      "category": "subagents",
+      "summary": {
+        "zh-CN": "为 Powertools 子智能体提供共享 DAG 任务看板、点对点邮箱、右侧 Sidecar 界面，并支持通过 Subagent Adapter v1 接入。",
+        "en": "Provides a shared DAG task board, point-to-point mailbox, right-pane Sidecar UI, and Subagent Adapter v1 integration for Powertools subagents."
+      },
+      "riskNote": {
+        "zh-CN": "社区独立维护。注册本地 MCP 服务器 team-mcp、127.0.0.1 回环的右侧 Sidecar 界面与 Subagent Adapter v1（mod:agent-team）；仅写入 ~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-team/；只读 Powertools ai-providers.json 元数据，不触碰系统钥匙串或 Refresh Token；出站请求仅发往已配置的模型供应商端点；绝不修改 app.asar 或 Powertools 文件。",
+        "en": "Community-maintained. Registers local MCP team-mcp, right-pane Sidecar UI (127.0.0.1 loopback), and Subagent Adapter v1 mod:agent-team. Stored in ~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-team/. ai-providers.json read-only; no keyrings/Refresh Tokens. Outbound only to configured model providers. Never modifies app.asar or Powertools files."
+      },
+      "legacyCompatible": false,
+      "recommendedNaming": "agy-powertools-mods-*"
     }
   ]
 }

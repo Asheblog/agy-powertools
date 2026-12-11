@@ -325,6 +325,16 @@ Aşağıdaki uzantılar topluluk yazarları tarafından bağımsız olarak geli�
 
 ## Sürüm Notları
 
+### v2.21.0-beta.4
+
+**Yeni özellikler**
+- **composer** Niyet tahmini açıkken ön plandaki veya arka plandaki her sohbet yanıtı bittiğinde öneri hazırlanıp önbelleğe alınır ve sohbete dönünce tıklamadan gösterilir (#536)
+
+**Düzeltmeler**
+- **subagents** Harici alt ajan bittikten sonra ilk uyandırma denemesi başarısız olduğunda ana sohbete bildirim gelmemesi düzeltildi; gerçek hata korunur (#540)
+- **sidebar** Antigravity 2.39 projeye göre gruplarken oluşturma tarihli başlıklarda proje adı artık tekrarlanmıyor (#537)
+- **edit** Mesajı yerinde düzenlerken Enter ve Esc tuşlarının bazen çalışmaması ve giriş kutusunun eski mesajda kalması düzeltildi (PR #538)
+
 ### v2.21.0-beta.3
 
 **Yeni özellikler**

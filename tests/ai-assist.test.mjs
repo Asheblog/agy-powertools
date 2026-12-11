@@ -3884,6 +3884,7 @@ test('completeAgentTurn falls back automatically on HTTP 400/422/501 or payload 
 test('native-host Beta AI RPCs manage providers, model discovery, tests, translateThinking, predictIntent, and deletion cleanup', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-beta-rpc-'));
   const dataDir = join(dir, 'data');
+  const appDataDir = join(dir, 'antigravity');
   mkdirSync(dataDir, { recursive: true });
   const portFile = join(dir, 'DevToolsActivePort');
   writeFileSync(portFile, '12351\n/devtools/browser/test\n');
@@ -3895,20 +3896,25 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
     url: 'https://127.0.0.1:5018/c/conv-beta',
     webSocketDebuggerUrl: 'ws://127.0.0.1:12351/devtools/page/beta-rpc-win'
   };
-  globalThis.fetch = async () => ({ ok: true, json: async () => [target] });
+  const secondTarget = { ...target, id: 'beta-rpc-other', webSocketDebuggerUrl: `${target.webSocketDebuggerUrl}-other` };
+  globalThis.fetch = async () => ({ ok: true, json: async () => [target, secondTarget] });
 
   const listCalls = [];
   const testCalls = [];
   const translateCalls = [];
   const predictCalls = [];
+  const deferredPredictions = new Map();
+  const predictionStarted = new Map(['background-a', 'background-b', 'queued-keep'].map(id => [id, Promise.withResolvers()]));
+  let deferPredictions = false;
   const catalogModel = 'deepseek-relay-1m';
-  let capturedClient = null;
+  const clientsByUrl = new Map();
   let stop;
 
   try {
     stop = startNativeIntegration({
       portFile,
       dataDir,
+      env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: appDataDir },
       wsl: false,
       onStatus() {},
       parseSessionData: () => ({}),
@@ -3952,11 +3958,17 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
       intentPredictor: {
         async predict(args) {
           predictCalls.push(args);
+          if (deferPredictions) {
+            const { promise, resolve } = Promise.withResolvers();
+            deferredPredictions.set(args.conversationId, resolve);
+            predictionStarted.get(args.conversationId)?.resolve();
+            return promise;
+          }
           return { ok: true, suggestion: 'Run the test suite next', cached: false };
         },
         clear() {}
       },
-      connect: async () => {
+      connect: async url => {
         const listeners = new Set();
         const replies = [];
         const deltas = [];
@@ -3987,25 +3999,27 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
             return {};
           }
         };
-        capturedClient = client;
+        clientsByUrl.set(url, client);
         return client;
       }
     });
 
     await stop.ready;
-    await capturedClient.emit({
+    const capturedClient = clientsByUrl.get(target.webSocketDebuggerUrl);
+    const otherClient = clientsByUrl.get(secondTarget.webSocketDebuggerUrl);
+    await Promise.all([capturedClient, otherClient].map(client => client.emit({
       method: 'Runtime.executionContextCreated',
       params: { context: { id: 11, origin: 'https://127.0.0.1:5018', auxData: { isDefault: true, frameId: 'main-frame' } } }
-    });
+    })));
 
     let seq = 0;
-    const rpc = async body => {
+    const rpc = async (body, client = capturedClient) => {
       const id = ++seq;
-      await capturedClient.emit({
+      await client.emit({
         method: 'Runtime.bindingCalled',
         params: { name: '__agyPowertoolsHost', executionContextId: 11, payload: JSON.stringify({ id, ...body }) }
       });
-      return capturedClient.replies.find(r => r.id === id)?.payload;
+      return client.replies.find(r => r.id === id)?.payload;
     };
 
     // 1. Initially empty provider list
@@ -4224,6 +4238,61 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
       reasoningEffort: 'low',
       apiKey: 'sk-resp-live'
     });
+
+    const writeTurn = (conversationId, stepIndex) => {
+      const logs = join(appDataDir, 'brain', conversationId, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(join(logs, 'transcript.jsonl'), [
+        { step_index: stepIndex, type: 'USER_INPUT', content: `Prompt ${stepIndex}` },
+        { step_index: stepIndex + 1, type: 'PLANNER_RESPONSE', content: `Reply ${stepIndex}` }
+      ].map(record => JSON.stringify(record)).join('\n') + '\n');
+    };
+    const complete = (conversationId, client = capturedClient) => rpc({ method: 'beta.predictIntent', completed: true, conversationId, language: 'en' }, client);
+    const completedState = (conversationId, action = 'lookup', client = capturedClient) => rpc({ method: 'beta.completedIntentState', action, conversationId, language: 'en' }, client);
+    for (const id of ['background-a', 'background-b', 'queued-drop', 'queued-keep']) writeTurn(id, 2);
+
+    deferPredictions = true;
+    const a = complete('background-a');
+    const sameTurnInOtherWindow = complete('background-a', otherClient);
+    const switchWhilePending = completedState('background-a', 'lookup', otherClient);
+    const b = complete('background-b');
+    const dropped = complete('queued-drop');
+    const queued = complete('queued-keep');
+    await Promise.all(['background-a', 'background-b'].map(id => predictionStarted.get(id).promise));
+    assert.deepEqual([...deferredPredictions.keys()].sort(), ['background-a', 'background-b']);
+    assert.equal(predictCalls.length, 3, 'at most two additional model calls may start');
+
+    await completedState('queued-drop', 'running', otherClient);
+    assert.equal((await dropped).skipped, true);
+    deferredPredictions.get('background-a')({ ok: true, suggestion: 'Follow-up A' });
+    const first = await a;
+    assert.equal(first.suggestion, 'Follow-up A');
+    assert.equal(first.stepIndex, 2);
+    assert.deepEqual(await sameTurnInOtherWindow, first);
+    assert.equal((await switchWhilePending).suggestion, 'Follow-up A');
+    assert.deepEqual(predictCalls.find(call => call.conversationId === 'background-a').turns, [
+      { user: 'Prompt 2', assistant: 'Reply 2', stepIndex: 2 }
+    ]);
+    await predictionStarted.get('queued-keep').promise;
+    assert.equal(deferredPredictions.has('queued-drop'), false);
+    deferredPredictions.get('queued-keep')({ ok: true, suggestion: 'Follow-up D' });
+    deferredPredictions.get('background-b')({ ok: true, suggestion: 'Follow-up B' });
+    await Promise.all([b, queued]);
+    deferPredictions = false;
+
+    assert.equal((await completedState('background-a', 'lookup', otherClient)).cached, true);
+    assert.deepEqual(await complete('background-a', otherClient), first);
+    assert.equal(predictCalls.length, 4);
+    await completedState('background-a', 'sent', otherClient);
+    assert.equal((await completedState('background-a')).suggestion, '');
+    assert.equal((await complete('background-a')).suggestion, '', 'a stale completion cannot regenerate the sent turn');
+    writeTurn('background-a', 7);
+    const next = await complete('background-a');
+    assert.equal(next.stepIndex, 7);
+    assert.notEqual(next.turnId, first.turnId);
+    writeTurn('background-a', 10);
+    assert.equal((await completedState('background-a')).suggestion, '', 'lookup must validate the most recent user step');
+    assert.equal(predictCalls.length, 5);
 
     // 6. beta.providerDelete uses providerId (never top-level numeric request.id), removes provider, and clears only matching settings
     const delNoId = await rpc({ method: 'beta.providerDelete' });

@@ -492,14 +492,16 @@ function createHarness(initialOpts = {}, { useFakeIO = false, useFakeTimers = fa
     betaAiProvider: '',
     betaAiModel: '',
     betaAiTranslateModel: '',
-    betaAiPredictModel: '',
+    betaAiPredictModel: initialOpts.betaComposerPredict ? 'provider::prediction-model' : '',
     ...initialOpts
   };
   let convId = 'conv-1';
   let running = false;
   const subscribers = new Set();
   const requests = [];
+  const completedStateRequests = [];
   let requestHandler = async () => ({ ok: true });
+  let completedStateHandler = () => ({ ok: true, skipped: true });
 
   const env = {
     document: dom.document,
@@ -510,6 +512,10 @@ function createHarness(initialOpts = {}, { useFakeIO = false, useFakeTimers = fa
     isTurnRunning: () => running,
     subscribe: fn => { subscribers.add(fn); return () => subscribers.delete(fn); },
     request: (method, params, timeoutMs) => {
+      if (method === 'beta.completedIntentState') {
+        completedStateRequests.push(params);
+        return Promise.resolve(completedStateHandler(params));
+      }
       requests.push({ method, params, timeoutMs });
       return Promise.resolve(requestHandler(method, params, timeoutMs));
     },
@@ -536,11 +542,13 @@ function createHarness(initialOpts = {}, { useFakeIO = false, useFakeTimers = fa
     moInstances,
     computedStyles,
     requests,
+    completedStateRequests,
     setOptions: patch => { opts = { ...opts, ...patch }; },
     setConvId: id => { convId = id; },
     setRunning: val => { running = Boolean(val); },
     emit: () => { for (const fn of subscribers) fn(); },
     setRequestHandler: fn => { requestHandler = fn; },
+    setCompletedStateHandler: fn => { completedStateHandler = fn; },
     advanceNow: ms => { if (fakeNow !== null) fakeNow += ms; },
     flushMicrotasks
   };
@@ -1036,10 +1044,98 @@ test('a completed turn checks the host even when virtualization leaves old or no
     await completeTurn();
     const predictions = requests.filter(request => request.method === 'beta.predictIntent');
     assert.equal(predictions.length, 3);
-    assert.equal(predictions[0].params.turnId, predictions[1].params.turnId);
+    assert.deepEqual(predictions[0].params.turns, predictions[1].params.turns);
+    assert.ok(predictions.every(({ params }) => params.completed));
     assert.equal(predictions[2].params.turns.length, 0);
     assert.equal(predictions[2].params.conversationId, 'conv-1');
   } finally {
+    controller.dispose();
+  }
+});
+
+test('Issue #536: background completions populate the cache and appear on switch without composer focus', async t => {
+  const harness = createHarness({ betaComposerPredict: true });
+  const { h, document, api, env, requests, completedStateRequests, flushMicrotasks } = harness;
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  const editorWrap = h('div', {}, editor);
+  document.body.appendChild(h('div', { 'data-testid': 'conversation-view' },
+    h('div', { 'data-testid': 'agent-input-box' }, editorWrap)));
+  const suggestion = () => editorWrap.querySelector('.agy-beta-ghost-label')?.textContent;
+  const jobs = new Map();
+  let running = [];
+  let storeChanged;
+  let sent;
+  env.adapter.runningConversationIds = () => running;
+  env.adapter.subscribeStore = listener => { storeChanged = listener; };
+  env.adapter.onUserSend = listener => { sent = listener; };
+  harness.setRequestHandler((method, params) => {
+    assert.equal(method, 'beta.predictIntent');
+    const { promise, resolve } = Promise.withResolvers();
+    jobs.set(params.conversationId, resolve);
+    return promise;
+  });
+  harness.setCompletedStateHandler(params => params.action === 'lookup' && params.conversationId === 'other-window'
+    ? { ok: true, cached: true, suggestion: 'Cached in the host', stepIndex: 12 }
+    : { ok: true, skipped: true });
+  const controller = api.mountBetaAi(env);
+  t.after(() => controller.dispose());
+
+  running = ['background-a', 'background-b'];
+  storeChanged();
+  assert.equal(requests.length, 0);
+  running = [];
+  storeChanged();
+  storeChanged();
+  assert.deepEqual(requests.map(({ params }) => params.conversationId), ['background-a', 'background-b']);
+  assert.ok(requests.every(({ params }) => params.completed && params.turns.length === 0));
+  jobs.get('background-a')({ ok: true, suggestion: 'Already generated', stepIndex: 3 });
+  await flushMicrotasks();
+  assert.equal(suggestion(), undefined);
+
+  assert.notEqual(document.activeElement, editor);
+  harness.setConvId('background-a');
+  harness.emit();
+  assert.equal(suggestion(), 'Already generated');
+  harness.setConvId('background-b');
+  harness.emit();
+  assert.equal(suggestion(), undefined);
+  jobs.get('background-b')({ ok: true, suggestion: 'Arrived after switch', stepIndex: 5 });
+  await flushMicrotasks();
+  assert.equal(suggestion(), 'Arrived after switch');
+
+  sent({ cascadeId: 'background-b' });
+  harness.emit();
+  assert.equal(suggestion(), undefined);
+  assert.ok(completedStateRequests.some(({ action, conversationId }) => action === 'sent' && conversationId === 'background-b'));
+  running = ['background-b'];
+  storeChanged();
+  running = [];
+  storeChanged();
+  jobs.get('background-b')({ ok: true, suggestion: 'For the new turn', stepIndex: 9 });
+  await flushMicrotasks();
+  assert.equal(suggestion(), 'For the new turn');
+  assert.equal(requests.length, 3);
+
+  harness.setConvId('other-window');
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(suggestion(), 'Cached in the host');
+  assert.equal(requests.length, 3);
+});
+
+test('Completion prediction skips remote windows, a missing model, and disabled settings', async () => {
+  for (const [options, ssh] of [[{}, true], [{ betaAiPredictModel: '' }, false], [{ betaComposerPredict: false }, false]]) {
+    const harness = createHarness({ betaComposerPredict: true, ...options });
+    const { api, env, requests, completedStateRequests, flushMicrotasks } = harness;
+    env.isRemoteSsh = () => ssh;
+    const controller = api.mountBetaAi(env);
+    harness.setRunning(true);
+    harness.emit();
+    harness.setRunning(false);
+    harness.emit();
+    await flushMicrotasks();
+    assert.deepEqual(requests, []);
+    assert.deepEqual(completedStateRequests, []);
     controller.dispose();
   }
 });
@@ -1206,7 +1302,7 @@ test('Composer ghost text triggers only on running -> idle when empty, hides nat
 // ---------------------------------------------------------------------------
 // 9. Ghost Text Fallback to beforeinput + Hide & Abort on Typing, Chat Switch, Non-Empty Tab
 // ---------------------------------------------------------------------------
-test('Composer ghost text aborts on typing, compositionstart, and chat switch, falls back to beforeinput, and ignores Tab when non-empty', async () => {
+test('Completion prediction survives typing and chat switches, defers display with a draft, and preserves composition and Tab behavior', async () => {
   const harness = createHarness({
     enabled: true,
     language: 'en',
@@ -1226,7 +1322,7 @@ test('Composer ghost text aborts on typing, compositionstart, and chat switch, f
   let pendingPredict = null;
   harness.setRequestHandler((method, params) => {
     if (method === 'beta.predictIntent') {
-      return new Promise(resolve => { pendingPredict = { resolve, reqId: params.reqId }; });
+      return new Promise(resolve => { pendingPredict = { resolve }; });
     }
     return { ok: true };
   });
@@ -1241,25 +1337,26 @@ test('Composer ghost text aborts on typing, compositionstart, and chat switch, f
   await flushMicrotasks();
 
   assert.ok(pendingPredict);
-  const firstReqId = pendingPredict.reqId;
-
-  // User starts typing while prediction is in flight -> immediately calls beta.abortPredict!
+  // A draft hides the UI while the completion can still be cached.
   editor.textContent = 'H';
   document.dispatchEvent({ type: 'input', target: editor });
-  assert.ok(requests.some(r => r.method === 'beta.abortPredict' && r.params.reqId === firstReqId));
+  assert.equal(requests.filter(r => r.method === 'beta.abortPredict').length, 0);
 
-  // Stale response resolving after abort MUST NOT mount ghost
   pendingPredict.resolve({ ok: true, suggestion: 'Commit the changes' });
   await flushMicrotasks();
   assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'input', target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, 'Commit the changes');
+  editor.textContent = 'H';
 
-  // Next turn finishes while editor is NON-empty -> MUST NOT trigger prediction
+  // A new turn still triggers one prediction with a draft present.
   harness.setRunning(true);
   harness.emit();
   harness.setRunning(false);
   harness.emit();
   await flushMicrotasks();
-  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 2);
 
   // Clear editor, run a new turn with changed response -> triggers prediction
   editor.textContent = '';
@@ -1272,12 +1369,14 @@ test('Composer ghost text aborts on typing, compositionstart, and chat switch, f
   await flushMicrotasks();
 
   assert.ok(pendingPredict);
-  const secondReqId = pendingPredict.reqId;
+  const previousConversationPrediction = pendingPredict;
 
-  // Switch conversation while in-flight -> aborts prediction
+  // Switching detaches the loading message while keeping the request alive.
   harness.setConvId('conv-2');
   harness.emit();
-  assert.ok(requests.some(r => r.method === 'beta.abortPredict' && r.params.reqId === secondReqId));
+  previousConversationPrediction.resolve({ ok: true, suggestion: 'Check build logs' });
+  await flushMicrotasks();
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
 
   // New turn in conv-2 completes -> shows ghost -> test fallback to beforeinput (no execCommand)
   pendingPredict = null;
@@ -1369,10 +1468,7 @@ test('dispose() removes styles, observers, listeners, __agyBetaTranslateDelta, D
 
   const controller = api.mountBetaAi(env);
   ioInstances[0].trigger(thinkingMd, true);
-  harness.setRunning(true);
-  harness.emit();
-  harness.setRunning(false);
-  harness.emit();
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
   await flushMicrotasks();
 
   const translateReq = requests.find(r => r.method === 'beta.translateThinking');
@@ -1729,7 +1825,7 @@ test('Accepting via Tab and deleting back to empty restores cached suggestion wi
   assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
   assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
 
-  // Turn 2 enters loading state; pressing Escape during loading aborts and permanently dismisses Turn 2!
+  // Turn 2 enters loading state; Escape dismisses it for this turn while the host finishes caching.
   assistantEl.textContent = 'Added unit tests for feature A.';
   pendingPredict = 'defer';
   harness.setRunning(true);
@@ -1738,7 +1834,6 @@ test('Accepting via Tab and deleting back to empty restores cached suggestion wi
   harness.emit();
   await flushMicrotasks();
   assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 2);
-  const turn2ReqId = pendingPredict.reqId;
 
   timers.advance(160);
   ghost = editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]');
@@ -1748,7 +1843,7 @@ test('Accepting via Tab and deleting back to empty restores cached suggestion wi
   document.dispatchEvent({ type: 'keydown', key: 'Escape', target: editor });
   assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
   assert.equal(timers.pendingCount(), 0);
-  assert.ok(requests.some(r => r.method === 'beta.abortPredict' && r.params.reqId === turn2ReqId));
+  assert.equal(requests.filter(r => r.method === 'beta.abortPredict').length, 0);
 
   // Late resolution and subsequent clicks MUST NOT show or re-request for Turn 2
   pendingPredict.resolve({ ok: true, suggestion: '推送代码' });

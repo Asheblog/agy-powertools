@@ -325,6 +325,16 @@ As extensões abaixo são mantidas e publicadas de forma independente por autore
 
 ## Registro de alterações
 
+### v2.21.0-beta.4
+
+**Novos recursos**
+- **composer** Com a previsão de intenção ativada, cada conversa em primeiro ou segundo plano gera e guarda uma sugestão ao terminar uma resposta, exibida ao voltar sem precisar clicar (#536)
+
+**Correções**
+- **subagents** Corrigida a falta de aviso na conversa principal quando a primeira tentativa falha após um subagente externo terminar; o erro real é mantido (#540)
+- **sidebar** O nome do projeto não se repete mais nos títulos com data de criação quando o Antigravity 2.39 agrupa por projeto (#537)
+- **edit** Enter e Esc voltam a funcionar ao editar mensagens no lugar, e a caixa de entrada não fica mais presa em uma mensagem antiga (PR #538)
+
 ### v2.21.0-beta.3
 
 **Novos recursos**

@@ -325,6 +325,16 @@ The extensions below are maintained and published independently by community aut
 
 ## Changelog
 
+### v2.21.0-beta.4
+
+**Features**
+- **composer** With composer intent prediction on, predict and cache a suggestion when any foreground or background conversation finishes a reply, and show it as soon as you return, with no extra click (#536)
+
+**Bug Fixes**
+- **subagents** Fix missing parent wake-ups after external subagents finish when the first wake attempt fails, and keep the real error instead of a later conflict (#540)
+- **sidebar** Stop repeating the project name in sidebar titles with creation dates when Antigravity 2.39 groups conversations by project (#537)
+- **edit** Fix Enter and Esc occasionally not working during inline message editing, which could leave the composer inside an old message (PR #538)
+
 ### v2.21.0-beta.3
 
 **Features**

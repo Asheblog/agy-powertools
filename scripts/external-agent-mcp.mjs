@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,7 @@ import {
   steeringClaimPrompt,
   suppressBatchesForShutdown
 } from '../lib/external-wakeup.mjs';
+import { atomicWriteFile } from '../lib/atomic-fs.mjs';
 import { MAX_STEER_MESSAGE_CHARS, normalizeCommsQuestionId, normalizeCommsSessionId } from '../lib/external-steering.mjs';
 import { redactSensitiveText } from '../lib/sensitive-text.mjs';
 
@@ -66,6 +67,47 @@ function resolveDataDir() {
   const fromEnv = (process.env.PLUGIN_DATA || process.env.AGY_POWERTOOLS_DATA_DIR || '').trim();
   if (fromEnv) return fromEnv;
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+}
+
+export const MCP_ERROR_LOG_MAX_BYTES = 256 * 1024;
+
+const MCP_TRANSPORT_ERROR_CODES = new Set([
+  'EPIPE', 'ERR_IPC_CHANNEL_CLOSED', 'ERR_STREAM_DESTROYED', 'ECONNRESET', 'ERR_STREAM_WRITE_AFTER_END'
+]);
+const MCP_FAULT_KINDS = new Set(['stdout', 'stderr', 'unhandledRejection', 'uncaughtException']);
+
+export function appendMcpErrorLog(dataDir, kind, err, { now = Date.now } = {}) {
+  if (!dataDir) return false;
+  try {
+    const logPath = join(dataDir, 'external-workers', 'mcp-error.log');
+    const code = err?.code;
+    // Error messages and stacks may carry arbitrary provider text and credentials.
+    const line = `${new Date(typeof now === 'function' ? now() : now).toISOString()} ${MCP_FAULT_KINDS.has(kind) ? kind : 'error'}${MCP_TRANSPORT_ERROR_CODES.has(code) ? ` [${code}]` : ''}\n`;
+    let existing = '';
+    try {
+      const fd = openSync(logPath, 'r');
+      try {
+        const size = fstatSync(fd).size;
+        const start = size > MCP_ERROR_LOG_MAX_BYTES - Buffer.byteLength(line)
+          ? Math.max(0, size - Math.floor(MCP_ERROR_LOG_MAX_BYTES / 2)) : 0;
+        const tail = Buffer.alloc(size - start);
+        const count = readSync(fd, tail, 0, tail.length, start);
+        const lines = tail.subarray(0, count).toString('utf8').split('\n');
+        if (start) lines.shift();
+        existing = lines.filter(entry => {
+          const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) ([a-zA-Z]+)(?: \[([A-Z_]+)\])?$/.exec(entry);
+          return parts && (MCP_FAULT_KINDS.has(parts[2]) || parts[2] === 'error')
+            && (!parts[3] || MCP_TRANSPORT_ERROR_CODES.has(parts[3]));
+        }).map(entry => `${entry}\n`).join('');
+      } finally {
+        closeSync(fd);
+      }
+    } catch {}
+    atomicWriteFile(logPath, existing + line, { encoding: 'utf8', mode: 0o600, dirMode: 0o700 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeWaitMs(raw, asyncRequested) {
@@ -2237,8 +2279,9 @@ async function settleWithin(promise, timeoutMs) {
 }
 
 function startStdioServer() {
+  const serverDataDir = resolveDataDir();
   const server = createExternalAgentMcpServer({
-    dataDir: resolveDataDir()
+    dataDir: serverDataDir
   });
 
   const inFlightDispatches = new Set();
@@ -2269,11 +2312,31 @@ function startStdioServer() {
       } catch {}
       await settleWithin(Promise.allSettled([...inFlightDispatches]), 2000);
       await settleWithin(new Promise(resolvePromise => process.stdout.write('', resolvePromise)), 500);
-    })().finally(() => process.exit(0));
+    })().finally(() => {
+      process.removeListener('unhandledRejection', onUnhandledRejection);
+      process.removeListener('uncaughtException', onUncaughtException);
+      process.exit(0);
+    });
     return shutdownTask;
   };
 
-  process.stdout.on('error', () => {});
+  // A closed output stream can fail independently of the background workers.
+  for (const stream of ['stdout', 'stderr']) {
+    process[stream].on('error', err => {
+      appendMcpErrorLog(serverDataDir, stream, err);
+      if (!MCP_TRANSPORT_ERROR_CODES.has(err?.code)) process.exit(1);
+    });
+  }
+
+  const exitForHostFault = (kind, err) => {
+    appendMcpErrorLog(serverDataDir, kind, err);
+    // Graceful shutdown suppresses batches that the Sidecar needs to recover.
+    process.exit(1);
+  };
+  const onUnhandledRejection = reason => exitForHostFault('unhandledRejection', reason);
+  const onUncaughtException = err => exitForHostFault('uncaughtException', err);
+  process.on('unhandledRejection', onUnhandledRejection);
+  process.on('uncaughtException', onUncaughtException);
 
   let buffer = '';
   process.stdin.setEncoding('utf8');
